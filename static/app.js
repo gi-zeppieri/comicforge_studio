@@ -1,0 +1,1391 @@
+/**
+ * File: static/app.js
+ * ComicForge Studio - Core Studio Shell & Tab 1 ("Cast & World") Controller.
+ * Exposes window.ComicForge bridge so modular workflow tabs (Step 3 Storyboard,
+ * Step 4 Panel Studio, Step 5 Page Layout) share project state cleanly.
+ */
+
+const STYLE_PRESETS = {
+  modern_graphic: {
+    art_style: "Modern Western graphic novel, crisp hand-inked contours, dynamic expressive cel-shading",
+    color_palette: "Rich cinematic contrast with warm amber highlights and deep cool slate shadows",
+    line_weight: "medium_ink",
+    shading_style: "cel_shaded",
+    lighting_mood: "Dramatic rim lighting with volumetric depth",
+    negative_prompt: "photorealistic, 3d render, watermark, blurry, speech bubbles, captions, text labels, UI"
+  },
+  seinen_manga: {
+    art_style: "High-detail Japanese seinen manga illustration, razor-sharp G-pen ink linework, monochrome screentone textures",
+    color_palette: "Crisp black-and-white ink with high-contrast monochrome grayscale screentones",
+    line_weight: "fine_line",
+    shading_style: "screentone_bw",
+    lighting_mood: "Stark chiaroscuro ink shadows and crisp white highlights",
+    negative_prompt: "color, 3d render, photorealistic, blurry, speech bubbles, kanji text, captions, watermark"
+  },
+  ligne_claire: {
+    art_style: "Classic Franco-Belgian Ligne Claire comic art, uniform clean continuous ink lines, flat vibrant gouache fills",
+    color_palette: "Vibrant saturated primaries balanced with warm pastel architectural tones",
+    line_weight: "fine_line",
+    shading_style: "cel_shaded",
+    lighting_mood: "Clear daylight readability with minimal clean cast shadows",
+    negative_prompt: "photorealistic, messy sketch, heavy grunge, 3d render, speech bubbles, text labels, watermark"
+  },
+  cyberpunk_noir: {
+    art_style: "Gritty cyberpunk noir comic art, heavy brush ink spot-blacks, atmospheric neon reflections and rain texture",
+    color_palette: "Electric cyan, magenta, and sodium-vapor amber slicing through deep obsidian blacks",
+    line_weight: "heavy_brush",
+    shading_style: "crosshatching",
+    lighting_mood: "High-contrast neon rim lighting in nocturnal rain haze",
+    negative_prompt: "bright cheerful pastel, 3d render, photorealistic, speech bubbles, text labels, watermark"
+  },
+  indie_watercolor: {
+    art_style: "European indie graphic novel, organic fountain-pen ink linework paired with textured watercolor washes",
+    color_palette: "Earthy ochre, muted teal, dusty rose, and warm paper-grain ivory highlights",
+    line_weight: "sketchy_graphite",
+    shading_style: "painterly",
+    lighting_mood: "Soft atmospheric golden-hour diffusion",
+    negative_prompt: "3d CGI, plastic skin, neon oversaturation, speech bubbles, text labels, watermark"
+  }
+};
+
+const state = {
+  projects: [],
+  project: null,
+  activeTab: "cast-world",
+  busyKeys: new Set(),
+  charViewMode: {}
+};
+
+const projectRenderListeners = [];
+const tabChangeListeners = [];
+
+// ---------------------------------------------------------------------------
+// Utilities & API Client
+// ---------------------------------------------------------------------------
+
+function escapeHtml(value) {
+  const div = document.createElement("div");
+  div.textContent = value ?? "";
+  return div.innerHTML;
+}
+
+function showToast(message, type = "info") {
+  const container = document.getElementById("toast-container");
+  const colors = {
+    info: "bg-zinc-900 border-zinc-700 text-zinc-100",
+    success: "bg-emerald-950/95 border-emerald-700/80 text-emerald-200",
+    error: "bg-rose-950/95 border-rose-700/80 text-rose-200"
+  };
+  const toast = document.createElement("div");
+  toast.className = `pointer-events-auto border rounded-xl px-4 py-3 text-xs font-medium shadow-2xl transition-opacity duration-300 ${colors[type] || colors.info}`;
+  toast.textContent = message;
+  container.appendChild(toast);
+
+  setTimeout(() => {
+    toast.classList.add("opacity-0");
+    setTimeout(() => toast.remove(), 300);
+  }, 4200);
+}
+
+async function apiFetch(url, options = {}) {
+  const fetchOpts = { ...options };
+  if (fetchOpts.body && !(fetchOpts.body instanceof FormData) && typeof fetchOpts.body === "object") {
+    fetchOpts.headers = { "Content-Type": "application/json", ...(fetchOpts.headers || {}) };
+    fetchOpts.body = JSON.stringify(fetchOpts.body);
+  }
+  const response = await fetch(url, fetchOpts);
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const errJson = await response.json();
+      detail = errJson.detail || JSON.stringify(errJson);
+    } catch (_) {
+      detail = await response.text();
+    }
+    throw new Error(detail);
+  }
+  return response.json();
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Module Bridge (window.ComicForge)
+// ---------------------------------------------------------------------------
+
+function setProject(updatedProject, options = { renderAll: true }) {
+  state.project = updatedProject;
+  if (updatedProject && updatedProject.id) {
+    localStorage.setItem("comicforge_active_project_id", updatedProject.id);
+  }
+  if (options.renderAll) {
+    renderActiveProject();
+  } else {
+    renderProjectBanner();
+  }
+}
+
+function updatePanelInProject(updatedPanel) {
+  if (!state.project || !updatedPanel || !updatedPanel.id) return;
+  const panels = state.project.panels || [];
+  const exists = panels.some((p) => p.id === updatedPanel.id);
+  state.project.panels = exists
+    ? panels.map((p) => (p.id === updatedPanel.id ? updatedPanel : p))
+    : [...panels, updatedPanel];
+  renderProjectBanner();
+}
+
+window.ComicForge = {
+  getProject: () => state.project,
+  getActiveTab: () => state.activeTab,
+  setProject,
+  updatePanel: updatePanelInProject,
+  refreshBanner: () => renderProjectBanner(),
+  apiFetch,
+  showToast,
+  escapeHtml,
+  openLightbox: (src, caption) => openLightbox(src, caption),
+  switchStudioTab: (tabKey) => switchStudioTab(tabKey),
+  onProjectRender: (fn) => {
+    if (typeof fn === "function") projectRenderListeners.push(fn);
+  },
+  onTabChange: (fn) => {
+    if (typeof fn === "function") tabChangeListeners.push(fn);
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Health & Project Lifecycle
+// ---------------------------------------------------------------------------
+
+async function checkHealth() {
+  const badge = document.getElementById("health-badge");
+  try {
+    const data = await apiFetch("/api/health");
+    if (data.gemini_configured) {
+      badge.textContent = `API Ready • ${data.image_model}`;
+      badge.title = `Image: ${data.image_model} | Director: ${data.text_model}`;
+      badge.className = "text-xs px-3 py-1.5 rounded-full bg-emerald-950/90 text-emerald-300 border border-emerald-800/80 whitespace-nowrap";
+    } else {
+      badge.textContent = "API Ready • Set GEMINI_API_KEY";
+      badge.className = "text-xs px-3 py-1.5 rounded-full bg-amber-950/90 text-amber-300 border border-amber-800/80 whitespace-nowrap";
+    }
+  } catch (_) {
+    badge.textContent = "Backend Offline";
+    badge.className = "text-xs px-3 py-1.5 rounded-full bg-rose-950 text-rose-300 border border-rose-800 whitespace-nowrap";
+  }
+}
+
+async function refreshProjectList(preferredProjectId = null) {
+  state.projects = await apiFetch("/api/projects");
+  renderProjectSelector();
+
+  const savedId = preferredProjectId || localStorage.getItem("comicforge_active_project_id");
+  const target = state.projects.find((p) => p.id === savedId) || state.projects[0] || null;
+
+  if (target) {
+    await selectProject(target.id);
+  } else {
+    state.project = null;
+    localStorage.removeItem("comicforge_active_project_id");
+    renderWorkspaceVisibility();
+  }
+}
+
+async function selectProject(projectId) {
+  if (!projectId) return;
+  try {
+    state.project = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}`);
+    localStorage.setItem("comicforge_active_project_id", state.project.id);
+    renderProjectSelector();
+    renderWorkspaceVisibility();
+    renderActiveProject();
+  } catch (err) {
+    showToast(`Failed to load project: ${err.message}`, "error");
+  }
+}
+
+function renderProjectSelector() {
+  const selector = document.getElementById("project-selector");
+  const deleteBtn = document.getElementById("delete-project-btn");
+
+  if (!state.projects.length) {
+    selector.innerHTML = `<option value="">No projects yet</option>`;
+    deleteBtn.classList.add("hidden");
+    return;
+  }
+
+  selector.innerHTML = state.projects
+    .map((p) => {
+      const selected = state.project && state.project.id === p.id ? "selected" : "";
+      return `<option value="${escapeHtml(p.id)}" ${selected}>${escapeHtml(p.title)}</option>`;
+    })
+    .join("");
+
+  deleteBtn.classList.toggle("hidden", !state.project);
+}
+
+function renderWorkspaceVisibility() {
+  const emptyView = document.getElementById("empty-workspace-view");
+  const studioView = document.getElementById("studio-workspace");
+  if (!state.project) {
+    emptyView.classList.remove("hidden");
+    studioView.classList.add("hidden");
+  } else {
+    emptyView.classList.add("hidden");
+    studioView.classList.remove("hidden");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tab Navigation
+// ---------------------------------------------------------------------------
+
+function switchStudioTab(tabKey) {
+  const prevTab = state.activeTab;
+  state.activeTab = tabKey;
+  document.querySelectorAll(".workflow-tab").forEach((btn) => {
+    const isActive = btn.dataset.tab === tabKey;
+    btn.className = isActive
+      ? "workflow-tab group relative flex items-center gap-2 px-4 py-3 text-xs sm:text-sm font-semibold border-b-2 border-amber-500 text-amber-400 whitespace-nowrap transition"
+      : "workflow-tab group relative flex items-center gap-2 px-4 py-3 text-xs sm:text-sm font-medium border-b-2 border-transparent text-zinc-400 hover:text-zinc-200 whitespace-nowrap transition";
+  });
+
+  document.querySelectorAll(".tab-panel").forEach((panel) => {
+    panel.classList.toggle("hidden", panel.id !== `tab-${tabKey}`);
+  });
+
+  tabChangeListeners.forEach((fn) => {
+    try {
+      fn(tabKey, prevTab);
+    } catch (err) {
+      console.error("Tab listener error:", err);
+    }
+  });
+}
+window.switchStudioTab = switchStudioTab;
+
+// ---------------------------------------------------------------------------
+// Master Render for Active Project
+// ---------------------------------------------------------------------------
+
+function renderActiveProject() {
+  if (!state.project) return;
+  renderProjectBanner();
+  renderStyleAnchorSection();
+  renderCharacterGrid();
+  renderLocationGrid();
+
+  projectRenderListeners.forEach((fn) => {
+    try {
+      fn(state.project);
+    } catch (err) {
+      console.error("Project render listener error:", err);
+    }
+  });
+}
+
+function renderProjectBanner() {
+  const p = state.project;
+  if (!p) return;
+
+  document.getElementById("project-banner-title").textContent = p.title;
+  document.getElementById("project-banner-id").textContent = p.id;
+  document.getElementById("project-banner-synopsis").textContent =
+    p.synopsis || "No synopsis set — lock your global style, characters, and recurring locations below.";
+
+  const chars = p.characters || [];
+  const locs = p.locations || [];
+  const pages = p.pages || [];
+  const panels = p.panels || [];
+
+  const lockedChars = chars.filter((c) => c.is_locked).length;
+  const lockedLocs = locs.filter((l) => l.is_locked).length;
+  const styleLocked = Boolean(p.style_anchor?.is_locked);
+
+  const approvedPanels = panels.filter((pn) => Boolean(pn.approved_image_path)).length;
+
+  document.getElementById("badge-cast-count").textContent = `${chars.length}C • ${locs.length}L`;
+  const sbBadge = document.getElementById("badge-storyboard-count");
+  if (sbBadge) {
+    sbBadge.textContent = `${pages.length}P • ${panels.length}Pn`;
+  }
+  const psBadge = document.getElementById("badge-panel-studio-count");
+  if (psBadge) {
+    psBadge.textContent = `${approvedPanels}/${panels.length} ✓`;
+  }
+  const plBadge = document.getElementById("badge-page-layout-count");
+  if (plBadge) {
+    const exportedPages = pages.filter((pg) => Boolean(pg.exported_image_path)).length;
+    plBadge.textContent = exportedPages > 0 ? `${pages.length}P • PDF✓` : `${pages.length}P`;
+  }
+
+  const pillsEl = document.getElementById("readiness-pills");
+  pillsEl.innerHTML = `
+    <span class="px-2.5 py-1 rounded-full border text-[11px] font-semibold ${
+      styleLocked
+        ? "bg-emerald-950/70 border-emerald-800 text-emerald-300"
+        : "bg-zinc-950 border-zinc-800 text-zinc-400"
+    }">
+      ${styleLocked ? "&#x1F512; Style Locked" : "Style Unlocked"}
+    </span>
+    <span class="px-2.5 py-1 rounded-full border text-[11px] font-semibold ${
+      lockedChars > 0
+        ? "bg-emerald-950/70 border-emerald-800 text-emerald-300"
+        : "bg-zinc-950 border-zinc-800 text-zinc-400"
+    }">
+      Cast Locked: ${lockedChars}/${chars.length}
+    </span>
+    <span class="px-2.5 py-1 rounded-full border text-[11px] font-semibold ${
+      lockedLocs > 0
+        ? "bg-emerald-950/70 border-emerald-800 text-emerald-300"
+        : "bg-zinc-950 border-zinc-800 text-zinc-400"
+    }">
+      Locations Locked: ${lockedLocs}/${locs.length}
+    </span>
+    <span class="px-2.5 py-1 rounded-full border text-[11px] font-semibold ${
+      panels.length > 0
+        ? "bg-amber-950/70 border-amber-800/80 text-amber-300"
+        : "bg-zinc-950 border-zinc-800 text-zinc-500"
+    }">
+      Storyboard: ${panels.length} panel${panels.length === 1 ? "" : "s"}
+    </span>
+    <span class="px-2.5 py-1 rounded-full border text-[11px] font-semibold ${
+      panels.length > 0 && approvedPanels === panels.length
+        ? "bg-emerald-950/80 border-emerald-700 text-emerald-300"
+        : approvedPanels > 0
+        ? "bg-amber-950/70 border-amber-800/80 text-amber-300"
+        : "bg-zinc-950 border-zinc-800 text-zinc-500"
+    }">
+      Panels Approved: ${approvedPanels}/${panels.length}
+    </span>
+  `;
+}
+
+// ---------------------------------------------------------------------------
+// 1A. Global Style Anchor Section
+// ---------------------------------------------------------------------------
+
+function renderStyleAnchorSection() {
+  const sa = state.project.style_anchor;
+  const isLocked = Boolean(sa.is_locked);
+  const isGenerating = state.busyKeys.has("style-gen");
+
+  document.getElementById("style-art-style").value = sa.art_style || "";
+  document.getElementById("style-color-palette").value = sa.color_palette || "";
+  document.getElementById("style-lighting-mood").value = sa.lighting_mood || "";
+  document.getElementById("style-line-weight").value = sa.line_weight || "medium_ink";
+  document.getElementById("style-shading-style").value = sa.shading_style || "cel_shaded";
+  document.getElementById("style-aspect-ratio").value = sa.aspect_ratio_default || "3:4";
+  document.getElementById("style-negative-prompt").value = sa.negative_prompt || "";
+
+  document.querySelectorAll(".style-input, .style-preset-btn").forEach((el) => {
+    el.disabled = isLocked;
+  });
+  document.getElementById("save-style-btn").disabled = isLocked;
+  document.getElementById("style-ref-controls").classList.toggle("opacity-50", isLocked);
+  document.getElementById("style-ref-controls").classList.toggle("pointer-events-none", isLocked);
+
+  const badge = document.getElementById("style-lock-badge");
+  const lockBtn = document.getElementById("toggle-style-lock-btn");
+
+  if (isLocked) {
+    badge.innerHTML = `<span>&#x1F512;</span><span>STYLE LOCKED</span>`;
+    badge.className = "inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1 rounded-full bg-emerald-950/90 text-emerald-300 border border-emerald-700/80";
+    lockBtn.textContent = "Unlock Style";
+    lockBtn.className = "px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 transition";
+  } else {
+    badge.innerHTML = `<span>&#x270E;</span><span>EDITABLE DRAFT</span>`;
+    badge.className = "inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1 rounded-full bg-amber-950/60 text-amber-300 border border-amber-800/60";
+    lockBtn.textContent = "Lock Global Style";
+    lockBtn.className = "px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-zinc-950 border border-emerald-500 transition";
+  }
+
+  const genBtn = document.getElementById("generate-style-ref-btn");
+  genBtn.disabled = isLocked || isGenerating;
+  genBtn.innerHTML = isGenerating ? "Generating..." : "&#x2728; Generate Sample";
+
+  const refs = sa.reference_image_paths || [];
+  document.getElementById("style-ref-count").textContent = `${refs.length} ref${refs.length === 1 ? "" : "s"}`;
+
+  const grid = document.getElementById("style-refs-grid");
+  if (!refs.length) {
+    grid.innerHTML = `
+      <div class="col-span-2 rounded-xl border border-dashed border-zinc-800 bg-studio-900/50 p-6 flex flex-col items-center justify-center text-center">
+        <p class="text-xs text-zinc-500">No style reference images attached yet.</p>
+        <p class="text-[11px] text-zinc-600 mt-1">Upload an example frame or click "Generate Sample".</p>
+      </div>
+    `;
+    return;
+  }
+
+  grid.innerHTML = refs
+    .map(
+      (path, idx) => `
+      <div class="group relative rounded-lg overflow-hidden border border-zinc-800 bg-zinc-900 aspect-video">
+        <img src="${escapeHtml(path)}" alt="Style Ref ${idx + 1}"
+          onclick="window.openLightbox('${escapeHtml(path)}', 'Global Style Reference #${idx + 1}')"
+          class="w-full h-full object-cover cursor-zoom-in group-hover:scale-[1.02] transition" />
+        ${
+          !isLocked
+            ? `<button type="button" onclick="window.removeStyleRef('${escapeHtml(path)}')"
+                title="Detach reference"
+                class="absolute top-1.5 right-1.5 w-6 h-6 rounded-md bg-black/75 hover:bg-rose-600 text-zinc-200 text-xs flex items-center justify-center opacity-0 group-hover:opacity-100 transition">
+                &#x2715;
+              </button>`
+            : ""
+        }
+      </div>
+    `
+    )
+    .join("");
+}
+
+function collectStyleFormPayload(isLockedOverride = null) {
+  const current = state.project.style_anchor;
+  return {
+    art_style: document.getElementById("style-art-style").value.trim(),
+    color_palette: document.getElementById("style-color-palette").value.trim(),
+    lighting_mood: document.getElementById("style-lighting-mood").value.trim(),
+    line_weight: document.getElementById("style-line-weight").value,
+    shading_style: document.getElementById("style-shading-style").value,
+    aspect_ratio_default: document.getElementById("style-aspect-ratio").value,
+    negative_prompt: document.getElementById("style-negative-prompt").value.trim(),
+    reference_image_paths: current.reference_image_paths || [],
+    is_locked: isLockedOverride !== null ? isLockedOverride : Boolean(current.is_locked)
+  };
+}
+
+async function removeStyleRef(path) {
+  if (!state.project) return;
+  try {
+    const updated = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/style/reference?path=${encodeURIComponent(path)}`,
+      { method: "DELETE" }
+    );
+    state.project.style_anchor = updated;
+    renderStyleAnchorSection();
+    showToast("Removed style reference image.", "info");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+window.removeStyleRef = removeStyleRef;
+
+// ---------------------------------------------------------------------------
+// 1B. Character Cast & 4-View Turnaround ("Soul ID") Grid
+// ---------------------------------------------------------------------------
+
+function renderCharacterGrid() {
+  const chars = state.project.characters || [];
+  const lockedCount = chars.filter((c) => c.is_locked).length;
+  document.getElementById("cast-summary-pill").textContent = `${chars.length} total • ${lockedCount} locked`;
+
+  const grid = document.getElementById("character-grid");
+  if (!chars.length) {
+    grid.innerHTML = `
+      <div class="lg:col-span-2 bg-studio-900/60 border border-dashed border-zinc-800 rounded-2xl p-10 text-center">
+        <p class="text-sm font-medium text-zinc-300 mb-1">No characters in cast yet</p>
+        <p class="text-xs text-zinc-500 mb-4">Add your protagonists and recurring cast to generate 4-view turnaround Soul ID sheets.</p>
+        <button type="button" onclick="document.getElementById('new-character-form').classList.remove('hidden')"
+          class="rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 px-4 py-2 text-xs font-semibold transition">
+          + Add First Character
+        </button>
+      </div>
+    `;
+    return;
+  }
+
+  grid.innerHTML = chars
+    .map((char) => {
+      const isBusy = state.busyKeys.has(`char:${char.id}`);
+      const viewMode = state.charViewMode[char.id] || "turnaround";
+      const activeImage =
+        viewMode === "expressions" ? char.expression_sheet_path : char.turnaround_image_path;
+
+      const lockBadge = char.is_locked
+        ? `<span class="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-700/80">
+             &#x1F512; SOUL ID LOCKED
+           </span>`
+        : `<span class="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-full bg-zinc-800 text-zinc-400 border border-zinc-700">
+             UNLOCKED
+           </span>`;
+
+      return `
+      <article class="bg-studio-900 border ${
+        char.is_locked ? "border-emerald-800/60" : "border-zinc-800"
+      } ${isBusy ? "generating-card" : ""} rounded-2xl overflow-hidden shadow-xl flex flex-col justify-between transition">
+        <div>
+          <div class="px-5 py-3.5 border-b border-zinc-800/90 flex items-center justify-between gap-2 bg-studio-850">
+            <div class="min-w-0">
+              <h4 class="text-base font-bold text-white truncate">${escapeHtml(char.name)}</h4>
+              <span class="text-[11px] font-mono text-zinc-500">${escapeHtml(char.id)}</span>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              ${lockBadge}
+            </div>
+          </div>
+
+          <div class="px-5 pt-2.5 flex items-center justify-between bg-zinc-950/50 border-b border-zinc-800/60 text-xs">
+            <div class="flex items-center gap-4">
+              <button type="button" onclick="window.setCharViewMode('${escapeHtml(char.id)}', 'turnaround')"
+                class="pb-2 font-semibold border-b-2 transition ${
+                  viewMode === "turnaround"
+                    ? "border-amber-500 text-amber-400"
+                    : "border-transparent text-zinc-500 hover:text-zinc-300"
+                }">
+                4-View Turnaround
+              </button>
+              <button type="button" onclick="window.setCharViewMode('${escapeHtml(char.id)}', 'expressions')"
+                class="pb-2 font-semibold border-b-2 transition ${
+                  viewMode === "expressions"
+                    ? "border-amber-500 text-amber-400"
+                    : "border-transparent text-zinc-500 hover:text-zinc-300"
+                }">
+                Expressions ${char.expression_sheet_path ? "&#x2713;" : ""}
+              </button>
+            </div>
+
+            ${
+              !char.is_locked
+                ? `<label class="pb-2 text-[11px] text-zinc-400 hover:text-amber-300 cursor-pointer transition">
+                     <span>Upload PNG</span>
+                     <input type="file" accept="image/*" class="hidden"
+                       onchange="window.uploadCharacterSheet('${escapeHtml(char.id)}', this)" />
+                   </label>`
+                : ""
+            }
+          </div>
+
+          <div class="relative aspect-video bg-zinc-950 border-b border-zinc-800/80 flex items-center justify-center overflow-hidden">
+            ${
+              activeImage
+                ? `<img src="${escapeHtml(activeImage)}" alt="${escapeHtml(char.name)} reference sheet"
+                     onclick="window.openLightbox('${escapeHtml(activeImage)}', '${escapeHtml(char.name)} — ${
+                    viewMode === "expressions" ? "Expression Sheet" : "4-View Turnaround Sheet"
+                  }')"
+                     class="w-full h-full object-contain cursor-zoom-in hover:scale-[1.01] transition" />`
+                : `<div class="text-center px-6">
+                     <p class="text-xs text-zinc-500 mb-1">${
+                       viewMode === "expressions"
+                         ? "No 6-Expression Sheet generated yet."
+                         : "No 4-View Turnaround Sheet generated yet."
+                     }</p>
+                     <p class="text-[11px] text-zinc-600">Front &bull; 3/4 &bull; Side Profile &bull; Back on neutral studio background</p>
+                   </div>`
+            }
+
+            ${
+              isBusy
+                ? `<div class="absolute inset-0 bg-zinc-950/85 backdrop-blur-sm flex flex-col items-center justify-center gap-3 px-6 text-center">
+                     <div class="w-8 h-8 border-2 border-amber-400 border-t-transparent rounded-full animate-spin"></div>
+                     <div class="text-xs font-semibold text-amber-300">Rendering Sheet with Gemini...</div>
+                     <div class="text-[11px] text-zinc-400">Conditioned on Global Style Anchor &amp; Immutable Traits</div>
+                   </div>`
+                : ""
+            }
+          </div>
+
+          <div class="p-5 space-y-3 text-xs">
+            <div>
+              <span class="uppercase tracking-wider text-[10px] font-bold text-zinc-500 block mb-0.5">Immutable Physical Traits</span>
+              <p class="text-zinc-200 leading-relaxed">${escapeHtml(char.immutable_traits || "Not specified")}</p>
+            </div>
+            <div>
+              <span class="uppercase tracking-wider text-[10px] font-bold text-zinc-500 block mb-0.5">Default Outfit &amp; Gear</span>
+              <p class="text-zinc-300 leading-relaxed">${escapeHtml(char.default_outfit || "Not specified")}</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="px-5 py-3.5 bg-zinc-950/60 border-t border-zinc-800/80 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
+            ${
+              viewMode === "turnaround"
+                ? `<button type="button"
+                     onclick="window.generateCharacterTurnaround('${escapeHtml(char.id)}')"
+                     ${char.is_locked || isBusy ? "disabled" : ""}
+                     class="rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:pointer-events-none text-zinc-950 font-semibold px-3.5 py-1.5 text-xs transition">
+                     ${char.turnaround_image_path ? "&#x21BB; Regenerate Turnaround" : "&#x2728; Generate 4-View Sheet"}
+                   </button>`
+                : `<button type="button"
+                     onclick="window.generateCharacterExpressions('${escapeHtml(char.id)}')"
+                     ${char.is_locked || isBusy ? "disabled" : ""}
+                     class="rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:pointer-events-none text-zinc-950 font-semibold px-3.5 py-1.5 text-xs transition">
+                     ${char.expression_sheet_path ? "&#x21BB; Regenerate Expressions" : "&#x2728; Generate Expressions"}
+                   </button>`
+            }
+
+            <button type="button"
+              onclick="window.openEditModal('character', '${escapeHtml(char.id)}')"
+              ${char.is_locked || isBusy ? "disabled" : ""}
+              class="rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 disabled:pointer-events-none text-zinc-200 px-3 py-1.5 text-xs font-medium transition">
+              Edit Traits
+            </button>
+          </div>
+
+          <div class="flex items-center gap-2">
+            <button type="button"
+              onclick="window.toggleCharacterLock('${escapeHtml(char.id)}', ${!char.is_locked})"
+              ${isBusy ? "disabled" : ""}
+              class="rounded-lg px-3 py-1.5 text-xs font-semibold border transition ${
+                char.is_locked
+                  ? "bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border-zinc-700"
+                  : "bg-emerald-600 hover:bg-emerald-500 text-zinc-950 border-emerald-500"
+              }">
+              ${char.is_locked ? "Unlock" : "Lock Character"}
+            </button>
+
+            ${
+              !char.is_locked
+                ? `<button type="button"
+                     onclick="window.deleteCharacter('${escapeHtml(char.id)}')"
+                     ${isBusy ? "disabled" : ""}
+                     title="Delete Character"
+                     class="rounded-lg bg-zinc-900 hover:bg-rose-950 text-zinc-400 hover:text-rose-300 border border-zinc-800 px-2.5 py-1.5 text-xs transition">
+                     &#x1F5D1;
+                   </button>`
+                : ""
+            }
+          </div>
+        </div>
+      </article>
+    `;
+    })
+    .join("");
+}
+
+function setCharViewMode(characterId, mode) {
+  state.charViewMode[characterId] = mode;
+  renderCharacterGrid();
+}
+window.setCharViewMode = setCharViewMode;
+
+async function generateCharacterTurnaround(characterId, extraInstructions = "") {
+  if (!state.project) return;
+  const busyKey = `char:${characterId}`;
+  state.busyKeys.add(busyKey);
+  state.charViewMode[characterId] = "turnaround";
+  renderCharacterGrid();
+
+  try {
+    const updated = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/characters/${encodeURIComponent(characterId)}/generate-turnaround`,
+      { method: "POST", body: { extra_instructions: extraInstructions } }
+    );
+    replaceCharacterInState(updated);
+    notifyListeners();
+    showToast(`Generated 4-view turnaround sheet for ${updated.name}!`, "success");
+  } catch (err) {
+    showToast(`Turnaround generation failed: ${err.message}`, "error");
+  } finally {
+    state.busyKeys.delete(busyKey);
+    renderCharacterGrid();
+  }
+}
+window.generateCharacterTurnaround = generateCharacterTurnaround;
+
+async function generateCharacterExpressions(characterId, extraInstructions = "") {
+  if (!state.project) return;
+  const busyKey = `char:${characterId}`;
+  state.busyKeys.add(busyKey);
+  state.charViewMode[characterId] = "expressions";
+  renderCharacterGrid();
+
+  try {
+    const updated = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/characters/${encodeURIComponent(characterId)}/generate-expressions`,
+      { method: "POST", body: { extra_instructions: extraInstructions } }
+    );
+    replaceCharacterInState(updated);
+    notifyListeners();
+    showToast(`Generated expression sheet for ${updated.name}!`, "success");
+  } catch (err) {
+    showToast(`Expression generation failed: ${err.message}`, "error");
+  } finally {
+    state.busyKeys.delete(busyKey);
+    renderCharacterGrid();
+  }
+}
+window.generateCharacterExpressions = generateCharacterExpressions;
+
+async function uploadCharacterSheet(characterId, inputEl) {
+  if (!state.project || !inputEl.files?.length) return;
+  const formData = new FormData();
+  formData.append("file", inputEl.files[0]);
+
+  const busyKey = `char:${characterId}`;
+  state.busyKeys.add(busyKey);
+  renderCharacterGrid();
+
+  try {
+    const updated = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/characters/${encodeURIComponent(characterId)}/upload-turnaround`,
+      { method: "POST", body: formData }
+    );
+    state.charViewMode[characterId] = "turnaround";
+    replaceCharacterInState(updated);
+    notifyListeners();
+    showToast(`Uploaded turnaround sheet for ${updated.name}.`, "success");
+  } catch (err) {
+    showToast(`Upload failed: ${err.message}`, "error");
+  } finally {
+    state.busyKeys.delete(busyKey);
+    inputEl.value = "";
+    renderCharacterGrid();
+  }
+}
+window.uploadCharacterSheet = uploadCharacterSheet;
+
+async function toggleCharacterLock(characterId, isLocked) {
+  if (!state.project) return;
+  try {
+    const updated = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/characters/${encodeURIComponent(characterId)}/lock`,
+      { method: "POST", body: { is_locked: isLocked } }
+    );
+    replaceCharacterInState(updated);
+    renderProjectBanner();
+    renderCharacterGrid();
+    notifyListeners();
+    showToast(
+      isLocked ? `Locked ${updated.name}'s Soul ID!` : `Unlocked ${updated.name} for editing.`,
+      isLocked ? "success" : "info"
+    );
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+window.toggleCharacterLock = toggleCharacterLock;
+
+async function deleteCharacter(characterId) {
+  if (!state.project) return;
+  const char = state.project.characters.find((c) => c.id === characterId);
+  if (!char || !confirm(`Delete character "${char.name}"?`)) return;
+
+  try {
+    await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/characters/${encodeURIComponent(characterId)}`,
+      { method: "DELETE" }
+    );
+    // Reload full project so cleaned panel character_ids / bubble references sync cleanly
+    state.project = await apiFetch(`/api/projects/${encodeURIComponent(state.project.id)}`);
+    renderActiveProject();
+    showToast(`Deleted ${char.name}.`, "info");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+window.deleteCharacter = deleteCharacter;
+
+function replaceCharacterInState(updatedChar) {
+  if (!state.project) return;
+  state.project.characters = state.project.characters.map((c) =>
+    c.id === updatedChar.id ? updatedChar : c
+  );
+}
+
+function notifyListeners() {
+  if (!state.project) return;
+  projectRenderListeners.forEach((fn) => {
+    try {
+      fn(state.project);
+    } catch (err) {
+      console.error("Project listener error:", err);
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 1C. Location Reference Grid
+// ---------------------------------------------------------------------------
+
+function renderLocationGrid() {
+  const locs = state.project.locations || [];
+  const lockedCount = locs.filter((l) => l.is_locked).length;
+  document.getElementById("location-summary-pill").textContent = `${locs.length} total • ${lockedCount} locked`;
+
+  const grid = document.getElementById("location-grid");
+  if (!locs.length) {
+    grid.innerHTML = `
+      <div class="md:col-span-2 xl:col-span-3 bg-studio-900/60 border border-dashed border-zinc-800 rounded-2xl p-8 text-center">
+        <p class="text-sm font-medium text-zinc-300 mb-1">No recurring locations yet</p>
+        <p class="text-xs text-zinc-500 mb-4">Add key environments to generate 16:9 establishing reference sheets anchored to your Style Bible.</p>
+        <button type="button" onclick="document.getElementById('new-location-form').classList.remove('hidden')"
+          class="rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 px-4 py-2 text-xs font-semibold transition">
+          + Add First Location
+        </button>
+      </div>
+    `;
+    return;
+  }
+
+  grid.innerHTML = locs
+    .map((loc) => {
+      const isBusy = state.busyKeys.has(`loc:${loc.id}`);
+      return `
+      <article class="bg-studio-900 border ${
+        loc.is_locked ? "border-emerald-800/60" : "border-zinc-800"
+      } ${isBusy ? "generating-card" : ""} rounded-2xl overflow-hidden shadow-xl flex flex-col justify-between">
+        <div>
+          <div class="px-4 py-3 border-b border-zinc-800/90 flex items-center justify-between gap-2 bg-studio-850">
+            <h4 class="text-sm font-bold text-white truncate">${escapeHtml(loc.name)}</h4>
+            <div class="flex items-center gap-2 shrink-0">
+              ${
+                !loc.is_locked
+                  ? `<label class="text-[11px] text-zinc-400 hover:text-amber-300 cursor-pointer">
+                       <span>Upload</span>
+                       <input type="file" accept="image/*" class="hidden"
+                         onchange="window.uploadLocationSheet('${escapeHtml(loc.id)}', this)" />
+                     </label>`
+                  : ""
+              }
+              <span class="text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                loc.is_locked
+                  ? "bg-emerald-950 text-emerald-300 border-emerald-700/80"
+                  : "bg-zinc-800 text-zinc-400 border-zinc-700"
+              }">
+                ${loc.is_locked ? "&#x1F512; LOCKED" : "DRAFT"}
+              </span>
+            </div>
+          </div>
+
+          <div class="relative aspect-video bg-zinc-950 border-b border-zinc-800/80 flex items-center justify-center overflow-hidden">
+            ${
+              loc.reference_image_path
+                ? `<img src="${escapeHtml(loc.reference_image_path)}" alt="${escapeHtml(loc.name)}"
+                     onclick="window.openLightbox('${escapeHtml(loc.reference_image_path)}', '${escapeHtml(loc.name)} — Establishing Location Reference')"
+                     class="w-full h-full object-cover cursor-zoom-in hover:scale-[1.02] transition" />`
+                : `<div class="text-center px-5">
+                     <p class="text-xs text-zinc-500">No establishing reference generated yet.</p>
+                   </div>`
+            }
+
+            ${
+              isBusy
+                ? `<div class="absolute inset-0 bg-zinc-950/85 backdrop-blur-sm flex flex-col items-center justify-center gap-2.5 px-4 text-center">
+                     <div class="w-7 h-7 border-2 border-amber-400 border-t-transparent rounded-full animate-spin"></div>
+                     <div class="text-xs font-semibold text-amber-300">Generating Environment...</div>
+                   </div>`
+                : ""
+            }
+          </div>
+
+          <div class="p-4 text-xs">
+            <span class="uppercase tracking-wider text-[10px] font-bold text-zinc-500 block mb-0.5">Setting &amp; Architecture</span>
+            <p class="text-zinc-300 leading-relaxed line-clamp-3">${escapeHtml(loc.description || "No description")}</p>
+          </div>
+        </div>
+
+        <div class="px-4 py-3 bg-zinc-950/60 border-t border-zinc-800/80 flex items-center justify-between gap-2 flex-wrap">
+          <div class="flex items-center gap-1.5">
+            <button type="button"
+              onclick="window.generateLocationReference('${escapeHtml(loc.id)}')"
+              ${loc.is_locked || isBusy ? "disabled" : ""}
+              class="rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:pointer-events-none text-zinc-950 font-semibold px-3 py-1.5 text-xs transition">
+              ${loc.reference_image_path ? "&#x21BB; Regenerate" : "&#x2728; Generate"}
+            </button>
+            <button type="button"
+              onclick="window.openEditModal('location', '${escapeHtml(loc.id)}')"
+              ${loc.is_locked || isBusy ? "disabled" : ""}
+              class="rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 disabled:pointer-events-none text-zinc-200 px-2.5 py-1.5 text-xs transition">
+              Edit
+            </button>
+          </div>
+
+          <div class="flex items-center gap-1.5">
+            <button type="button"
+              onclick="window.toggleLocationLock('${escapeHtml(loc.id)}', ${!loc.is_locked})"
+              ${isBusy ? "disabled" : ""}
+              class="rounded-lg px-2.5 py-1.5 text-xs font-semibold border transition ${
+                loc.is_locked
+                  ? "bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border-zinc-700"
+                  : "bg-emerald-600 hover:bg-emerald-500 text-zinc-950 border-emerald-500"
+              }">
+              ${loc.is_locked ? "Unlock" : "Lock"}
+            </button>
+            ${
+              !loc.is_locked
+                ? `<button type="button"
+                     onclick="window.deleteLocation('${escapeHtml(loc.id)}')"
+                     ${isBusy ? "disabled" : ""}
+                     class="rounded-lg bg-zinc-900 hover:bg-rose-950 text-zinc-400 hover:text-rose-300 border border-zinc-800 px-2 py-1.5 text-xs transition">
+                     &#x1F5D1;
+                   </button>`
+                : ""
+            }
+          </div>
+        </div>
+      </article>
+    `;
+    })
+    .join("");
+}
+
+async function generateLocationReference(locationId, extraInstructions = "") {
+  if (!state.project) return;
+  const busyKey = `loc:${locationId}`;
+  state.busyKeys.add(busyKey);
+  renderLocationGrid();
+
+  try {
+    const updated = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/locations/${encodeURIComponent(locationId)}/generate-reference`,
+      { method: "POST", body: { extra_instructions: extraInstructions } }
+    );
+    replaceLocationInState(updated);
+    notifyListeners();
+    showToast(`Generated location sheet for ${updated.name}!`, "success");
+  } catch (err) {
+    showToast(`Location generation failed: ${err.message}`, "error");
+  } finally {
+    state.busyKeys.delete(busyKey);
+    renderLocationGrid();
+  }
+}
+window.generateLocationReference = generateLocationReference;
+
+async function uploadLocationSheet(locationId, inputEl) {
+  if (!state.project || !inputEl.files?.length) return;
+  const formData = new FormData();
+  formData.append("file", inputEl.files[0]);
+
+  const busyKey = `loc:${locationId}`;
+  state.busyKeys.add(busyKey);
+  renderLocationGrid();
+
+  try {
+    const updated = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/locations/${encodeURIComponent(locationId)}/upload-reference`,
+      { method: "POST", body: formData }
+    );
+    replaceLocationInState(updated);
+    notifyListeners();
+    showToast(`Uploaded reference for ${updated.name}.`, "success");
+  } catch (err) {
+    showToast(`Upload failed: ${err.message}`, "error");
+  } finally {
+    state.busyKeys.delete(busyKey);
+    inputEl.value = "";
+    renderLocationGrid();
+  }
+}
+window.uploadLocationSheet = uploadLocationSheet;
+
+async function toggleLocationLock(locationId, isLocked) {
+  if (!state.project) return;
+  try {
+    const updated = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/locations/${encodeURIComponent(locationId)}/lock`,
+      { method: "POST", body: { is_locked: isLocked } }
+    );
+    replaceLocationInState(updated);
+    renderProjectBanner();
+    renderLocationGrid();
+    notifyListeners();
+    showToast(isLocked ? `Locked location "${updated.name}".` : `Unlocked "${updated.name}".`, "info");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+window.toggleLocationLock = toggleLocationLock;
+
+async function deleteLocation(locationId) {
+  if (!state.project) return;
+  const loc = state.project.locations.find((l) => l.id === locationId);
+  if (!loc || !confirm(`Delete location "${loc.name}"?`)) return;
+
+  try {
+    await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/locations/${encodeURIComponent(locationId)}`,
+      { method: "DELETE" }
+    );
+    state.project = await apiFetch(`/api/projects/${encodeURIComponent(state.project.id)}`);
+    renderActiveProject();
+    showToast(`Deleted location "${loc.name}".`, "info");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+window.deleteLocation = deleteLocation;
+
+function replaceLocationInState(updatedLoc) {
+  if (!state.project) return;
+  state.project.locations = state.project.locations.map((l) =>
+    l.id === updatedLoc.id ? updatedLoc : l
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Modals (New Project, Edit Character/Location, Fullscreen Lightbox)
+// ---------------------------------------------------------------------------
+
+function openNewProjectModal() {
+  document.getElementById("new-project-modal").classList.remove("hidden");
+  document.getElementById("modal-project-title").focus();
+}
+
+function closeNewProjectModal() {
+  document.getElementById("new-project-modal").classList.add("hidden");
+}
+
+function openEditModal(type, id) {
+  if (!state.project) return;
+  document.getElementById("edit-entity-type").value = type;
+  document.getElementById("edit-entity-id").value = id;
+  document.getElementById("edit-extra-notes").value = "";
+
+  if (type === "character") {
+    const char = state.project.characters.find((c) => c.id === id);
+    if (!char) return;
+    document.getElementById("entity-edit-title").textContent = `Edit Character — ${char.name}`;
+    document.getElementById("edit-entity-name").value = char.name;
+    document.getElementById("edit-field-1-label").textContent = "Immutable Physical Traits";
+    document.getElementById("edit-field-1").value = char.immutable_traits || "";
+    document.getElementById("edit-field-2-wrap").classList.remove("hidden");
+    document.getElementById("edit-field-2").value = char.default_outfit || "";
+  } else {
+    const loc = state.project.locations.find((l) => l.id === id);
+    if (!loc) return;
+    document.getElementById("entity-edit-title").textContent = `Edit Location — ${loc.name}`;
+    document.getElementById("edit-entity-name").value = loc.name;
+    document.getElementById("edit-field-1-label").textContent = "Architectural & Atmospheric Description";
+    document.getElementById("edit-field-1").value = loc.description || "";
+    document.getElementById("edit-field-2-wrap").classList.add("hidden");
+  }
+
+  document.getElementById("entity-edit-modal").classList.remove("hidden");
+}
+window.openEditModal = openEditModal;
+
+function closeEditModal() {
+  document.getElementById("entity-edit-modal").classList.add("hidden");
+}
+
+async function saveEditedEntity(andRegenerate = false) {
+  if (!state.project) return;
+  const type = document.getElementById("edit-entity-type").value;
+  const id = document.getElementById("edit-entity-id").value;
+  const name = document.getElementById("edit-entity-name").value.trim();
+  const field1 = document.getElementById("edit-field-1").value.trim();
+  const field2 = document.getElementById("edit-field-2").value.trim();
+  const extraNotes = document.getElementById("edit-extra-notes").value.trim();
+
+  if (!name) return;
+
+  try {
+    if (type === "character") {
+      const updated = await apiFetch(
+        `/api/projects/${encodeURIComponent(state.project.id)}/characters/${encodeURIComponent(id)}`,
+        {
+          method: "PUT",
+          body: { name, immutable_traits: field1, default_outfit: field2 }
+        }
+      );
+      replaceCharacterInState(updated);
+      renderCharacterGrid();
+      notifyListeners();
+      closeEditModal();
+      showToast(`Saved ${updated.name}.`, "success");
+      if (andRegenerate) {
+        await generateCharacterTurnaround(id, extraNotes);
+      }
+    } else {
+      const updated = await apiFetch(
+        `/api/projects/${encodeURIComponent(state.project.id)}/locations/${encodeURIComponent(id)}`,
+        {
+          method: "PUT",
+          body: { name, description: field1 }
+        }
+      );
+      replaceLocationInState(updated);
+      renderLocationGrid();
+      notifyListeners();
+      closeEditModal();
+      showToast(`Saved ${updated.name}.`, "success");
+      if (andRegenerate) {
+        await generateLocationReference(id, extraNotes);
+      }
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+function openLightbox(src, caption = "") {
+  document.getElementById("lightbox-img").src = src;
+  document.getElementById("lightbox-caption").textContent = caption;
+  document.getElementById("lightbox-modal").classList.remove("hidden");
+}
+window.openLightbox = openLightbox;
+
+function closeLightbox() {
+  document.getElementById("lightbox-modal").classList.add("hidden");
+  document.getElementById("lightbox-img").src = "";
+}
+
+// ---------------------------------------------------------------------------
+// DOM Event Wiring
+// ---------------------------------------------------------------------------
+
+document.addEventListener("DOMContentLoaded", async () => {
+  document.querySelectorAll(".workflow-tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchStudioTab(btn.dataset.tab));
+  });
+
+  document.getElementById("project-selector").addEventListener("change", (e) => {
+    if (e.target.value) selectProject(e.target.value);
+  });
+
+  document.getElementById("delete-project-btn").addEventListener("click", async () => {
+    if (!state.project) return;
+    if (!confirm(`Permanently delete project "${state.project.title}" and all generated sheets?`)) return;
+    try {
+      await apiFetch(`/api/projects/${encodeURIComponent(state.project.id)}`, { method: "DELETE" });
+      showToast(`Deleted project "${state.project.title}".`, "info");
+      localStorage.removeItem("comicforge_active_project_id");
+      await refreshProjectList();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("open-new-project-btn").addEventListener("click", openNewProjectModal);
+  document.getElementById("empty-create-project-btn").addEventListener("click", openNewProjectModal);
+  document.getElementById("close-new-project-modal").addEventListener("click", closeNewProjectModal);
+  document.getElementById("cancel-new-project-btn").addEventListener("click", closeNewProjectModal);
+
+  document.getElementById("new-project-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const title = document.getElementById("modal-project-title").value.trim();
+    const synopsis = document.getElementById("modal-project-synopsis").value.trim();
+    const presetKey = document.getElementById("modal-project-preset").value;
+    const initialPages = parseInt(document.getElementById("modal-project-pages").value || "1", 10);
+    if (!title) return;
+
+    const preset = STYLE_PRESETS[presetKey] || STYLE_PRESETS.modern_graphic;
+    try {
+      const created = await apiFetch("/api/projects", {
+        method: "POST",
+        body: {
+          title,
+          synopsis,
+          initial_pages: initialPages,
+          style_anchor: { ...preset, aspect_ratio_default: "3:4", is_locked: false }
+        }
+      });
+      e.target.reset();
+      closeNewProjectModal();
+      showToast(`Created workspace "${created.title}".`, "success");
+      await refreshProjectList(created.id);
+      switchStudioTab("cast-world");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.querySelectorAll(".style-preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!state.project || state.project.style_anchor.is_locked) return;
+      const preset = STYLE_PRESETS[btn.dataset.stylePreset];
+      if (!preset) return;
+      document.getElementById("style-art-style").value = preset.art_style;
+      document.getElementById("style-color-palette").value = preset.color_palette;
+      document.getElementById("style-line-weight").value = preset.line_weight;
+      document.getElementById("style-shading-style").value = preset.shading_style;
+      document.getElementById("style-lighting-mood").value = preset.lighting_mood;
+      document.getElementById("style-negative-prompt").value = preset.negative_prompt;
+      document.getElementById("style-save-hint").textContent = "Preset loaded — click Save Style Settings.";
+    });
+  });
+
+  document.getElementById("style-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.project) return;
+    try {
+      const updated = await apiFetch(
+        `/api/projects/${encodeURIComponent(state.project.id)}/style`,
+        { method: "PUT", body: collectStyleFormPayload() }
+      );
+      state.project.style_anchor = updated;
+      document.getElementById("style-save-hint").textContent = "";
+      renderStyleAnchorSection();
+      showToast("Saved Global Style Anchor.", "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("toggle-style-lock-btn").addEventListener("click", async () => {
+    if (!state.project) return;
+    const nextLock = !state.project.style_anchor.is_locked;
+    try {
+      const payload = nextLock
+        ? collectStyleFormPayload(true)
+        : { ...state.project.style_anchor, is_locked: false };
+      const updated = await apiFetch(
+        `/api/projects/${encodeURIComponent(state.project.id)}/style`,
+        { method: "PUT", body: payload }
+      );
+      state.project.style_anchor = updated;
+      document.getElementById("style-save-hint").textContent = "";
+      renderProjectBanner();
+      renderStyleAnchorSection();
+      showToast(
+        nextLock ? "Global Style Anchor locked!" : "Global Style Anchor unlocked for editing.",
+        nextLock ? "success" : "info"
+      );
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("upload-style-ref-input").addEventListener("change", async (e) => {
+    if (!state.project || !e.target.files?.length) return;
+    const formData = new FormData();
+    formData.append("file", e.target.files[0]);
+    try {
+      const updated = await apiFetch(
+        `/api/projects/${encodeURIComponent(state.project.id)}/style/upload-reference`,
+        { method: "POST", body: formData }
+      );
+      state.project.style_anchor = updated;
+      renderStyleAnchorSection();
+      showToast("Uploaded style reference anchor.", "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      e.target.value = "";
+    }
+  });
+
+  document.getElementById("generate-style-ref-btn").addEventListener("click", async () => {
+    if (!state.project) return;
+    state.busyKeys.add("style-gen");
+    renderStyleAnchorSection();
+
+    try {
+      const savedStyle = await apiFetch(
+        `/api/projects/${encodeURIComponent(state.project.id)}/style`,
+        { method: "PUT", body: collectStyleFormPayload(false) }
+      );
+      state.project.style_anchor = savedStyle;
+
+      const customPrompt = document.getElementById("style-sample-prompt").value.trim();
+      const body = customPrompt ? { subject_prompt: customPrompt } : {};
+      const updated = await apiFetch(
+        `/api/projects/${encodeURIComponent(state.project.id)}/style/generate-reference`,
+        { method: "POST", body }
+      );
+      state.project.style_anchor = updated;
+      showToast("Generated visual style anchor sample!", "success");
+    } catch (err) {
+      showToast(`Style generation failed: ${err.message}`, "error");
+    } finally {
+      state.busyKeys.delete("style-gen");
+      renderStyleAnchorSection();
+    }
+  });
+
+  const newCharForm = document.getElementById("new-character-form");
+  document.getElementById("toggle-new-char-form-btn").addEventListener("click", () => {
+    newCharForm.classList.toggle("hidden");
+    if (!newCharForm.classList.contains("hidden")) {
+      document.getElementById("char-name-input").focus();
+    }
+  });
+  document.getElementById("close-new-char-form-btn").addEventListener("click", () => {
+    newCharForm.classList.add("hidden");
+  });
+
+  newCharForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.project) return;
+    const name = document.getElementById("char-name-input").value.trim();
+    const immutable_traits = document.getElementById("char-traits-input").value.trim();
+    const default_outfit = document.getElementById("char-outfit-input").value.trim();
+    const autoGen = document.getElementById("char-autogen-checkbox").checked;
+    if (!name) return;
+
+    try {
+      const created = await apiFetch(
+        `/api/projects/${encodeURIComponent(state.project.id)}/characters`,
+        { method: "POST", body: { name, immutable_traits, default_outfit } }
+      );
+      state.project.characters.push(created);
+      e.target.reset();
+      document.getElementById("char-autogen-checkbox").checked = true;
+      newCharForm.classList.add("hidden");
+      renderActiveProject();
+      showToast(`Added ${created.name} to cast.`, "success");
+
+      if (autoGen) {
+        generateCharacterTurnaround(created.id);
+      }
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  const newLocForm = document.getElementById("new-location-form");
+  document.getElementById("toggle-new-loc-form-btn").addEventListener("click", () => {
+    newLocForm.classList.toggle("hidden");
+    if (!newLocForm.classList.contains("hidden")) {
+      document.getElementById("loc-name-input").focus();
+    }
+  });
+  document.getElementById("close-new-loc-form-btn").addEventListener("click", () => {
+    newLocForm.classList.add("hidden");
+  });
+
+  newLocForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.project) return;
+    const name = document.getElementById("loc-name-input").value.trim();
+    const description = document.getElementById("loc-desc-input").value.trim();
+    const autoGen = document.getElementById("loc-autogen-checkbox").checked;
+    if (!name) return;
+
+    try {
+      const created = await apiFetch(
+        `/api/projects/${encodeURIComponent(state.project.id)}/locations`,
+        { method: "POST", body: { name, description } }
+      );
+      state.project.locations.push(created);
+      e.target.reset();
+      document.getElementById("loc-autogen-checkbox").checked = true;
+      newLocForm.classList.add("hidden");
+      renderActiveProject();
+      showToast(`Added location "${created.name}".`, "success");
+
+      if (autoGen) {
+        generateLocationReference(created.id);
+      }
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("close-entity-edit-modal").addEventListener("click", closeEditModal);
+  document.getElementById("cancel-entity-edit-btn").addEventListener("click", closeEditModal);
+  document.getElementById("entity-edit-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    saveEditedEntity(false);
+  });
+  document.getElementById("save-and-regen-entity-btn").addEventListener("click", () => {
+    saveEditedEntity(true);
+  });
+
+  document.getElementById("close-lightbox-btn").addEventListener("click", closeLightbox);
+  document.getElementById("lightbox-modal").addEventListener("click", (e) => {
+    if (e.target.id === "lightbox-modal") closeLightbox();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeLightbox();
+      closeNewProjectModal();
+      closeEditModal();
+    }
+  });
+
+  await checkHealth();
+  await refreshProjectList();
+});

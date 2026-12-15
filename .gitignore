@@ -1,0 +1,110 @@
+# ==============================================================================
+# ComicForge Studio — .gitignore
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. ComicForge Studio Runtime, User Projects & Patch Archives
+# ------------------------------------------------------------------------------
+# Exclude generated comic projects, rendered panels, cutouts, and 300 DPI exports
+workspace/
+exports/
+outputs/
+tmp/
+temp/
+
+# Exclude patch / hotfix zip archives dropped into the root directory during setup
+*.zip
+*.tar.gz
+*.7z
+
+# Exclude local machine-specific launcher scripts if customized per developer
+# (Comment these out if you intend to commit the default templates to the repo)
+# start_studio.sh
+# start_studio.ps1
+# start_studio.bat
+
+# ------------------------------------------------------------------------------
+# 2. Local AI Models & Caches (rembg / ONNX)
+# ------------------------------------------------------------------------------
+.rembg/
+.u2net/
+*.onnx
+
+# ------------------------------------------------------------------------------
+# 3. Google Cloud, Credentials & Environment Secrets
+# ------------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*credentials*.json
+*service-account*.json
+*service_account*.json
+gcloud/
+.gcloud/
+
+# ------------------------------------------------------------------------------
+# 4. Python & FastAPI / Uvicorn
+# ------------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Packaging & distribution
+build/
+dist/
+*.egg-info/
+.installed.cfg
+*.egg
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Testing, type-checking & linting caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ------------------------------------------------------------------------------
+# 5. Git Merge, Rebase & Patch Conflict Artifacts
+# ------------------------------------------------------------------------------
+*.orig
+*.rej
+*.BACKUP.*
+*.BASE.*
+*.LOCAL.*
+*.REMOTE.*
+*_BACKUP_*
+*_BASE_*
+*_LOCAL_*
+*_REMOTE_*
+*.merge_file_*
+
+# ------------------------------------------------------------------------------
+# 6. Editors, IDEs & OS Metadata (Windows / WSL / Linux / macOS)
+# ------------------------------------------------------------------------------
+# VS Code & JetBrains
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Linux & macOS
+.DS_Store
+.directory
+.Trash-*

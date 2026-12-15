@@ -1,0 +1,1086 @@
+"""
+File: main.py
+ComicForge Studio - FastAPI Application Entrypoint (Steps 1-6 Complete).
+
+Serves:
+  - Project CRUD (/api/projects)
+  - Global StyleAnchor endpoints (/api/projects/{project_id}/style...)
+  - Character "Soul ID" & 4-View Turnaround endpoints (/api/projects/{project_id}/characters...)
+  - Location Reference Sheet endpoints (/api/projects/{project_id}/locations...)
+  - Step 3 Script-to-Storyboard & Reference Router endpoints (via storyboard_router)
+  - /workspace/* mounted static asset directory & / zero-build dark-mode Studio UI
+"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+import io
+import logging
+import os
+from pathlib import Path
+from typing import Annotated
+from uuid import uuid4
+
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, Field
+import uvicorn
+
+from ai_engine import AIEngine, AIEngineConfigError, AIEngineError
+from exporter import ComicExporter
+from models import (
+    Character,
+    Location,
+    Page,
+    PageLayoutSaveRequest,
+    Project,
+    ProjectCreateRequest,
+    ProjectExportRequest,
+    ProjectExportResponse,
+    ProjectSummary,
+    StyleAnchor,
+)
+from storage import (
+    InvalidPathError,
+    ProjectNotFoundError,
+    StorageError,
+    StorageManager,
+)
+from inpaint_router import router as inpaint_router
+from panel_studio_router import router as panel_studio_router
+from storyboard_router import router as storyboard_router
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("comicforge.api")
+
+BASE_DIR = Path(__file__).resolve().parent
+WORKSPACE_DIR = Path(os.getenv("COMICFORGE_WORKSPACE_DIR", BASE_DIR / "workspace")).resolve()
+STATIC_DIR = Path(os.getenv("COMICFORGE_STATIC_DIR", BASE_DIR / "static")).resolve()
+
+WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Step 2 Request Payloads
+# ---------------------------------------------------------------------------
+
+
+class StyleGenerateRequest(BaseModel):
+    """Payload for generating a visual style anchor sample image."""
+
+    subject_prompt: str = Field(
+        default=(
+            "Dramatic establishing comic book keyframe showcasing signature inking, "
+            "color grading, lighting contrast, and texture treatment"
+        ),
+        min_length=3,
+        max_length=1500,
+    )
+    aspect_ratio: str = Field(default="16:9")
+
+
+class CharacterCreateRequest(BaseModel):
+    """Payload for creating a new cast member."""
+
+    name: str = Field(..., min_length=1, max_length=120)
+    immutable_traits: str = Field(default="", max_length=2000)
+    default_outfit: str = Field(default="", max_length=2000)
+
+
+class CharacterUpdateRequest(BaseModel):
+    """Payload for updating a character's metadata or lock state."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    immutable_traits: str | None = Field(default=None, max_length=2000)
+    default_outfit: str | None = Field(default=None, max_length=2000)
+    is_locked: bool | None = None
+
+
+class LockToggleRequest(BaseModel):
+    """Explicit lock state payload."""
+
+    is_locked: bool
+
+
+class GenerateSheetRequest(BaseModel):
+    """Optional extra art-direction notes when generating or regenerating a sheet."""
+
+    extra_instructions: str = Field(default="", max_length=1500)
+
+
+class LocationCreateRequest(BaseModel):
+    """Payload for creating a recurring comic location."""
+
+    name: str = Field(..., min_length=1, max_length=140)
+    description: str = Field(default="", max_length=2500)
+
+
+class LocationUpdateRequest(BaseModel):
+    """Payload for updating a recurring comic location."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=140)
+    description: str | None = Field(default=None, max_length=2500)
+    is_locked: bool | None = None
+
+
+# ---------------------------------------------------------------------------
+# Lifespan & App Initialization
+# ---------------------------------------------------------------------------
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialize and tear down shared StorageManager and AIEngine instances."""
+    storage = StorageManager(base_dir=WORKSPACE_DIR)
+    ai_engine = AIEngine(workspace_dir=WORKSPACE_DIR)
+
+    app.state.storage = storage
+    app.state.ai_engine = ai_engine
+
+    logger.info(
+        "ComicForge Studio ready | workspace=%s | gemini_key_configured=%s | image_model=%s | text_model=%s",
+        WORKSPACE_DIR,
+        ai_engine.is_configured,
+        ai_engine.image_model,
+        ai_engine.text_model,
+    )
+    try:
+        yield
+    finally:
+        await ai_engine.aclose()
+
+
+app = FastAPI(
+    title="ComicForge Studio API",
+    description="Local AI comic creation studio backend powered by FastAPI and google-genai.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Dependency Injection & Helpers
+# ---------------------------------------------------------------------------
+
+
+def get_storage(request: Request) -> StorageManager:
+    """Provide the workspace StorageManager instance."""
+    return request.app.state.storage
+
+
+def get_ai_engine(request: Request) -> AIEngine:
+    """Provide the Google GenAI AIEngine instance."""
+    return request.app.state.ai_engine
+
+
+StorageDep = Annotated[StorageManager, Depends(get_storage)]
+AIEngineDep = Annotated[AIEngine, Depends(get_ai_engine)]
+
+
+async def _read_validated_png_upload(upload: UploadFile) -> bytes:
+    """Read an uploaded image file, validate with Pillow, and normalize to PNG bytes."""
+    raw = await upload.read()
+    if not raw:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is empty.",
+        )
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            img.load()
+            converted = img.convert("RGBA") if img.mode in ("RGBA", "LA", "P") else img.convert("RGB")
+            buf = io.BytesIO()
+            converted.save(buf, format="PNG")
+            return buf.getvalue()
+    except (UnidentifiedImageError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid image file uploaded: {exc}",
+        ) from exc
+
+
+def _find_character(project: Project, character_id: str) -> Character:
+    for char in project.characters:
+        if char.id == character_id:
+            return char
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail=f"Character '{character_id}' not found in project '{project.id}'.",
+    )
+
+
+def _find_location(project: Project, location_id: str) -> Location:
+    for loc in project.locations:
+        if loc.id == location_id:
+            return loc
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail=f"Location '{location_id}' not found in project '{project.id}'.",
+    )
+
+
+def _valid_style_refs(storage: StorageManager, style_anchor: StyleAnchor) -> list[str]:
+    """Filter style reference paths to ones that currently exist on disk."""
+    valid: list[str] = []
+    for path in style_anchor.reference_image_paths:
+        try:
+            storage.resolve_asset_path(path)
+            valid.append(path)
+        except (FileNotFoundError, InvalidPathError):
+            logger.warning("Skipping missing style reference image: %s", path)
+    return valid
+
+
+def _build_turnaround_prompt(
+    style_anchor: StyleAnchor,
+    character: Character,
+    extra_instructions: str = "",
+) -> str:
+    """Construct a deterministic 4-view Character Turnaround Model Sheet prompt."""
+    traits = character.immutable_traits.strip() or "Distinctive comic protagonist features"
+    outfit = character.default_outfit.strip() or "Signature everyday comic outfit"
+    extra = f"\nAdditional Art Direction: {extra_instructions.strip()}" if extra_instructions.strip() else ""
+
+    return (
+        f"{style_anchor.to_prompt_block()}\n\n"
+        "TASK: Create a clean, professional 4-view Character Turnaround Model Sheet arranged horizontally "
+        "left-to-right across a single wide frame.\n"
+        "VIEWS REQUIRED (left to right, full-body head-to-toe, aligned on the same horizontal ground line "
+        "at identical scale and height):\n"
+        "1. Full-body FRONT view (neutral relaxed standing A-pose, looking straight ahead)\n"
+        "2. Full-body THREE-QUARTER (3/4) front view\n"
+        "3. Full-body SIDE PROFILE view\n"
+        "4. Full-body BACK view\n\n"
+        f"CHARACTER NAME: {character.name}\n"
+        f"IMMUTABLE PHYSICAL TRAITS (must match identically across all 4 views): {traits}\n"
+        f"DEFAULT OUTFIT & ACCESSORIES (must match identically across all 4 views): {outfit}"
+        f"{extra}\n\n"
+        "STRICT CONSTRAINTS:\n"
+        "- Plain, solid neutral light-gray studio background (#E4E4E7) with zero background scenery or props.\n"
+        "- Crisp, unobstructed full-body silhouettes from top of head/hair to soles of footwear in every view.\n"
+        "- Strictly NO text, NO captions, NO view labels, NO watermarks, NO speech bubbles, and NO comic panel borders."
+    )
+
+
+def _build_expression_prompt(
+    style_anchor: StyleAnchor,
+    character: Character,
+    extra_instructions: str = "",
+) -> str:
+    """Construct a 6-expression Character Facial Expression Sheet prompt."""
+    traits = character.immutable_traits.strip() or "Consistent facial features"
+    outfit = character.default_outfit.strip() or "Consistent collar/neckline"
+    extra = f"\nAdditional Art Direction: {extra_instructions.strip()}" if extra_instructions.strip() else ""
+
+    return (
+        f"{style_anchor.to_prompt_block()}\n\n"
+        "TASK: Create a 6-headshot Character Expression Reference Sheet arranged in a clean 3x2 grid "
+        "on a solid neutral light-gray studio background (#E4E4E7).\n"
+        "EXPRESSIONS REQUIRED: (1) Neutral/Calm, (2) Determined/Focused, (3) Joyful/Warm Smile, "
+        "(4) Shocked/Surprised, (5) Angry/Fierce, (6) Worried/Somber.\n"
+        f"CHARACTER: {character.name}\n"
+        f"IMMUTABLE TRAITS: {traits}\n"
+        f"WARDROBE NECKLINE/SHOULDERS: {outfit}"
+        f"{extra}\n"
+        "STRICT CONSTRAINTS: Preserve exact facial structure, eye color, hairstyle, scars/markings, and "
+        "art style from the attached character turnaround sheet. Strictly NO text labels, NO speech bubbles, NO borders."
+    )
+
+
+def _build_location_prompt(
+    style_anchor: StyleAnchor,
+    location: Location,
+    extra_instructions: str = "",
+) -> str:
+    """Construct an unpopulated wide establishing Location Reference Sheet prompt."""
+    desc = location.description.strip() or f"Detailed comic book environment for {location.name}"
+    extra = f"\nAdditional Art Direction: {extra_instructions.strip()}" if extra_instructions.strip() else ""
+
+    return (
+        f"{style_anchor.to_prompt_block()}\n\n"
+        "TASK: Create a wide cinematic establishing Location Concept & Environment Reference Sheet "
+        "for a comic book production bible.\n"
+        f"LOCATION NAME: {location.name}\n"
+        f"ENVIRONMENT & ARCHITECTURAL DETAILS: {desc}"
+        f"{extra}\n\n"
+        "STRICT CONSTRAINTS:\n"
+        "- Clear spatial geometry, architectural landmarks, recurring props, depth planes, and atmospheric lighting.\n"
+        "- Unpopulated environment: NO foreground characters or people.\n"
+        "- Strictly NO text labels, NO title cards, NO speech bubbles, NO watermarks, and NO panel borders."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Exception Handlers
+# ---------------------------------------------------------------------------
+
+
+@app.exception_handler(ProjectNotFoundError)
+async def _handle_not_found(_request: Request, exc: ProjectNotFoundError) -> JSONResponse:
+    return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": str(exc)})
+
+
+@app.exception_handler(InvalidPathError)
+async def _handle_invalid_path(_request: Request, exc: InvalidPathError) -> JSONResponse:
+    return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"detail": str(exc)})
+
+
+@app.exception_handler(AIEngineConfigError)
+async def _handle_ai_config_error(_request: Request, exc: AIEngineConfigError) -> JSONResponse:
+    return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"detail": str(exc)})
+
+
+@app.exception_handler(AIEngineError)
+async def _handle_ai_error(_request: Request, exc: AIEngineError) -> JSONResponse:
+    logger.error("AI Engine generation error: %s", exc)
+    return JSONResponse(status_code=status.HTTP_502_BAD_GATEWAY, content={"detail": str(exc)})
+
+
+# ---------------------------------------------------------------------------
+# System & Project REST Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/health", tags=["system"])
+async def health_check(ai_engine: AIEngineDep) -> dict[str, object]:
+    """Return service readiness and Gemini model configuration status."""
+    return {
+        "status": "ok",
+        "app": "ComicForge Studio",
+        "version": "1.0.0",
+        "gemini_configured": ai_engine.is_configured,
+        "image_model": ai_engine.image_model,
+        "text_model": ai_engine.text_model,
+        "workspace_dir": str(WORKSPACE_DIR),
+    }
+
+
+@app.post(
+    "/api/projects",
+    response_model=Project,
+    status_code=status.HTTP_201_CREATED,
+    tags=["projects"],
+)
+async def create_project(payload: ProjectCreateRequest, storage: StorageDep) -> Project:
+    """Create a new comic project workspace with cast/, locations/, panels/, and exports/ folders."""
+    try:
+        return storage.create_project(
+            title=payload.title,
+            synopsis=payload.synopsis,
+            style_anchor=payload.style_anchor,
+            initial_pages=payload.initial_pages,
+        )
+    except StorageError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@app.get("/api/projects", response_model=list[ProjectSummary], tags=["projects"])
+async def list_projects(storage: StorageDep) -> list[ProjectSummary]:
+    """List all saved comic projects ordered by most recently modified."""
+    return storage.list_projects()
+
+
+@app.get("/api/projects/{project_id}", response_model=Project, tags=["projects"])
+async def load_project(project_id: str, storage: StorageDep) -> Project:
+    """Load full project state from workspace/{project_id}/project.json."""
+    return storage.load_project(project_id)
+
+
+@app.put("/api/projects/{project_id}", response_model=Project, tags=["projects"])
+async def save_project(project_id: str, project: Project, storage: StorageDep) -> Project:
+    """Persist updated full project state to workspace/{project_id}/project.json."""
+    validated_id = storage.validate_project_id(project_id)
+    if not storage.project_exists(validated_id):
+        raise ProjectNotFoundError(f"Project '{validated_id}' was not found.")
+    if project.id != validated_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Payload project.id '{project.id}' does not match URL project_id '{validated_id}'.",
+        )
+    return storage.save_project(project)
+
+
+@app.delete("/api/projects/{project_id}", status_code=status.HTTP_200_OK, tags=["projects"])
+async def delete_project(project_id: str, storage: StorageDep) -> dict[str, str]:
+    """Delete a project directory and all of its stored assets."""
+    storage.delete_project(project_id)
+    return {"status": "deleted", "project_id": project_id}
+
+
+# ---------------------------------------------------------------------------
+# Global StyleAnchor ("Style Bible") Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.put("/api/projects/{project_id}/style", response_model=StyleAnchor, tags=["style"])
+async def update_style_anchor(
+    project_id: str,
+    style_anchor: StyleAnchor,
+    storage: StorageDep,
+) -> StyleAnchor:
+    """Create, update, or lock/unlock a project's global StyleAnchor."""
+    project = storage.load_project(project_id)
+    project.style_anchor = style_anchor
+    storage.save_project(project)
+    return project.style_anchor
+
+
+@app.post("/api/projects/{project_id}/style/lock", response_model=StyleAnchor, tags=["style"])
+async def toggle_style_lock(
+    project_id: str,
+    payload: LockToggleRequest,
+    storage: StorageDep,
+) -> StyleAnchor:
+    """Toggle is_locked on the project's global StyleAnchor."""
+    project = storage.load_project(project_id)
+    project.style_anchor.is_locked = payload.is_locked
+    storage.save_project(project)
+    return project.style_anchor
+
+
+@app.post(
+    "/api/projects/{project_id}/style/upload-reference",
+    response_model=StyleAnchor,
+    tags=["style"],
+)
+async def upload_style_reference(
+    project_id: str,
+    storage: StorageDep,
+    file: UploadFile = File(...),
+) -> StyleAnchor:
+    """Upload a visual style reference image and attach it to project.style_anchor."""
+    project = storage.load_project(project_id)
+    if project.style_anchor.is_locked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Global Style Anchor is locked. Unlock it before adding reference images.",
+        )
+
+    png_bytes = await _read_validated_png_upload(file)
+    web_path = storage.save_image(
+        project_id=project.id,
+        category="exports",
+        image_bytes=png_bytes,
+        filename=f"style_ref_{uuid4().hex[:8]}.png",
+    )
+    project.style_anchor.reference_image_paths.append(web_path)
+    storage.save_project(project)
+    return project.style_anchor
+
+
+@app.post(
+    "/api/projects/{project_id}/style/generate-reference",
+    response_model=StyleAnchor,
+    tags=["style"],
+)
+async def generate_style_reference(
+    project_id: str,
+    payload: StyleGenerateRequest,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+) -> StyleAnchor:
+    """Generate a master style anchor reference frame conditioned on StyleAnchor fields."""
+    project = storage.load_project(project_id)
+    if project.style_anchor.is_locked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Global Style Anchor is locked. Unlock it before generating new style references.",
+        )
+
+    existing_refs = _valid_style_refs(storage, project.style_anchor)
+    prompt = (
+        f"{project.style_anchor.to_prompt_block()}\n\n"
+        "TASK: Create a master visual style anchor illustration that establishes the exact linework, "
+        "inking texture, color palette, shading treatment, and lighting atmosphere for this comic series.\n"
+        f"SCENE SUBJECT: {payload.subject_prompt.strip()}\n"
+        "STRICT CONSTRAINTS: No speech bubbles, no text captions, no UI overlays, no watermarks."
+    )
+
+    image_bytes = await ai_engine.generate_image(
+        prompt=prompt,
+        reference_images=existing_refs,
+        aspect_ratio=payload.aspect_ratio,
+    )
+    web_path = storage.save_image(
+        project_id=project.id,
+        category="exports",
+        image_bytes=image_bytes,
+        filename=f"style_anchor_{uuid4().hex[:8]}.png",
+    )
+    project.style_anchor.reference_image_paths.append(web_path)
+    storage.save_project(project)
+    return project.style_anchor
+
+
+@app.delete(
+    "/api/projects/{project_id}/style/reference",
+    response_model=StyleAnchor,
+    tags=["style"],
+)
+async def remove_style_reference(
+    project_id: str,
+    storage: StorageDep,
+    path: str = Query(..., description="Web path of the style reference image to detach."),
+) -> StyleAnchor:
+    """Detach a style reference image path from project.style_anchor."""
+    project = storage.load_project(project_id)
+    if project.style_anchor.is_locked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Global Style Anchor is locked. Unlock it before removing reference images.",
+        )
+
+    project.style_anchor.reference_image_paths = [
+        p for p in project.style_anchor.reference_image_paths if p != path
+    ]
+    storage.save_project(project)
+    return project.style_anchor
+
+
+# ---------------------------------------------------------------------------
+# Character ("Soul ID") Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.post(
+    "/api/projects/{project_id}/characters",
+    response_model=Character,
+    status_code=status.HTTP_201_CREATED,
+    tags=["characters"],
+)
+async def create_character(
+    project_id: str,
+    payload: CharacterCreateRequest,
+    storage: StorageDep,
+) -> Character:
+    """Add a new character to the project's cast."""
+    project = storage.load_project(project_id)
+    character = Character(
+        name=payload.name.strip(),
+        immutable_traits=payload.immutable_traits.strip(),
+        default_outfit=payload.default_outfit.strip(),
+    )
+    project.characters.append(character)
+    storage.save_project(project)
+    return character
+
+
+@app.put(
+    "/api/projects/{project_id}/characters/{character_id}",
+    response_model=Character,
+    tags=["characters"],
+)
+async def update_character(
+    project_id: str,
+    character_id: str,
+    payload: CharacterUpdateRequest,
+    storage: StorageDep,
+) -> Character:
+    """Update character traits, default outfit, or lock status."""
+    project = storage.load_project(project_id)
+    character = _find_character(project, character_id)
+
+    unlocking = payload.is_locked is False
+    modifying_fields = any(
+        val is not None for val in (payload.name, payload.immutable_traits, payload.default_outfit)
+    )
+    if character.is_locked and not unlocking and modifying_fields:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Character '{character.name}' is locked. Unlock the character before editing traits.",
+        )
+
+    if payload.name is not None:
+        character.name = payload.name.strip()
+    if payload.immutable_traits is not None:
+        character.immutable_traits = payload.immutable_traits.strip()
+    if payload.default_outfit is not None:
+        character.default_outfit = payload.default_outfit.strip()
+    if payload.is_locked is not None:
+        character.is_locked = payload.is_locked
+
+    storage.save_project(project)
+    return character
+
+
+@app.post(
+    "/api/projects/{project_id}/characters/{character_id}/lock",
+    response_model=Character,
+    tags=["characters"],
+)
+async def toggle_character_lock(
+    project_id: str,
+    character_id: str,
+    payload: LockToggleRequest,
+    storage: StorageDep,
+) -> Character:
+    """Lock or unlock a character's visual identity (Soul ID)."""
+    project = storage.load_project(project_id)
+    character = _find_character(project, character_id)
+    character.is_locked = payload.is_locked
+    storage.save_project(project)
+    return character
+
+
+@app.delete(
+    "/api/projects/{project_id}/characters/{character_id}",
+    status_code=status.HTTP_200_OK,
+    tags=["characters"],
+)
+async def delete_character(
+    project_id: str,
+    character_id: str,
+    storage: StorageDep,
+) -> dict[str, str]:
+    """Remove a character from the project cast and clean up panel/bubble references."""
+    project = storage.load_project(project_id)
+    character = _find_character(project, character_id)
+    if character.is_locked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Character '{character.name}' is locked. Unlock before deleting.",
+        )
+
+    project.characters = [c for c in project.characters if c.id != character_id]
+    for panel in project.panels:
+        if character_id in panel.character_ids:
+            panel.character_ids = [cid for cid in panel.character_ids if cid != character_id]
+    for page in project.pages:
+        for bubble in page.bubbles:
+            if bubble.character_id == character_id:
+                bubble.character_id = None
+
+    storage.save_project(project)
+    return {"status": "deleted", "character_id": character_id}
+
+
+@app.post(
+    "/api/projects/{project_id}/characters/{character_id}/generate-turnaround",
+    response_model=Character,
+    tags=["characters"],
+)
+async def generate_character_turnaround(
+    project_id: str,
+    character_id: str,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+    payload: GenerateSheetRequest | None = None,
+) -> Character:
+    """
+    Generate or regenerate a 4-view Character Turnaround Sheet (front, 3/4, side profile, back)
+    on a neutral background, conditioned on the project's StyleAnchor.
+    """
+    project = storage.load_project(project_id)
+    character = _find_character(project, character_id)
+    if character.is_locked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Character '{character.name}' is locked. Unlock before regenerating turnaround sheet.",
+        )
+
+    extra = payload.extra_instructions if payload else ""
+    prompt = _build_turnaround_prompt(project.style_anchor, character, extra_instructions=extra)
+    style_refs = _valid_style_refs(storage, project.style_anchor)
+
+    image_bytes = await ai_engine.generate_image(
+        prompt=prompt,
+        reference_images=style_refs,
+        aspect_ratio="16:9",
+    )
+
+    latest_project = storage.load_project(project_id)
+    latest_char = _find_character(latest_project, character_id)
+    web_path = storage.save_image(
+        project_id=latest_project.id,
+        category="cast",
+        image_bytes=image_bytes,
+        filename=f"{character_id}_turnaround_{uuid4().hex[:8]}.png",
+    )
+    latest_char.turnaround_image_path = web_path
+    storage.save_project(latest_project)
+    return latest_char
+
+
+@app.post(
+    "/api/projects/{project_id}/characters/{character_id}/generate-expressions",
+    response_model=Character,
+    tags=["characters"],
+)
+async def generate_character_expressions(
+    project_id: str,
+    character_id: str,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+    payload: GenerateSheetRequest | None = None,
+) -> Character:
+    """Generate a 6-expression facial reference sheet anchored on the character's turnaround sheet."""
+    project = storage.load_project(project_id)
+    character = _find_character(project, character_id)
+    if character.is_locked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Character '{character.name}' is locked. Unlock before regenerating expression sheet.",
+        )
+
+    refs: list[str] = []
+    if character.turnaround_image_path:
+        try:
+            storage.resolve_asset_path(character.turnaround_image_path)
+            refs.append(character.turnaround_image_path)
+        except (FileNotFoundError, InvalidPathError):
+            pass
+    refs.extend(_valid_style_refs(storage, project.style_anchor))
+
+    extra = payload.extra_instructions if payload else ""
+    prompt = _build_expression_prompt(project.style_anchor, character, extra_instructions=extra)
+
+    image_bytes = await ai_engine.generate_image(
+        prompt=prompt,
+        reference_images=refs,
+        aspect_ratio="16:9",
+    )
+
+    latest_project = storage.load_project(project_id)
+    latest_char = _find_character(latest_project, character_id)
+    web_path = storage.save_image(
+        project_id=latest_project.id,
+        category="cast",
+        image_bytes=image_bytes,
+        filename=f"{character_id}_expressions_{uuid4().hex[:8]}.png",
+    )
+    latest_char.expression_sheet_path = web_path
+    storage.save_project(latest_project)
+    return latest_char
+
+
+@app.post(
+    "/api/projects/{project_id}/characters/{character_id}/upload-turnaround",
+    response_model=Character,
+    tags=["characters"],
+)
+async def upload_character_turnaround(
+    project_id: str,
+    character_id: str,
+    storage: StorageDep,
+    file: UploadFile = File(...),
+) -> Character:
+    """Upload a custom artist-drawn turnaround/reference sheet for a character."""
+    project = storage.load_project(project_id)
+    character = _find_character(project, character_id)
+    if character.is_locked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Character '{character.name}' is locked. Unlock before replacing turnaround sheet.",
+        )
+
+    png_bytes = await _read_validated_png_upload(file)
+    web_path = storage.save_image(
+        project_id=project.id,
+        category="cast",
+        image_bytes=png_bytes,
+        filename=f"{character_id}_turnaround_{uuid4().hex[:8]}.png",
+    )
+    character.turnaround_image_path = web_path
+    storage.save_project(project)
+    return character
+
+
+# ---------------------------------------------------------------------------
+# Location Reference Sheet Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.post(
+    "/api/projects/{project_id}/locations",
+    response_model=Location,
+    status_code=status.HTTP_201_CREATED,
+    tags=["locations"],
+)
+async def create_location(
+    project_id: str,
+    payload: LocationCreateRequest,
+    storage: StorageDep,
+) -> Location:
+    """Create a recurring location entry in the project world bible."""
+    project = storage.load_project(project_id)
+    location = Location(
+        name=payload.name.strip(),
+        description=payload.description.strip(),
+    )
+    project.locations.append(location)
+    storage.save_project(project)
+    return location
+
+
+@app.put(
+    "/api/projects/{project_id}/locations/{location_id}",
+    response_model=Location,
+    tags=["locations"],
+)
+async def update_location(
+    project_id: str,
+    location_id: str,
+    payload: LocationUpdateRequest,
+    storage: StorageDep,
+) -> Location:
+    """Update a location's name, description, or lock state."""
+    project = storage.load_project(project_id)
+    location = _find_location(project, location_id)
+
+    unlocking = payload.is_locked is False
+    modifying_fields = any(val is not None for val in (payload.name, payload.description))
+    if location.is_locked and not unlocking and modifying_fields:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Location '{location.name}' is locked. Unlock before editing description.",
+        )
+
+    if payload.name is not None:
+        location.name = payload.name.strip()
+    if payload.description is not None:
+        location.description = payload.description.strip()
+    if payload.is_locked is not None:
+        location.is_locked = payload.is_locked
+
+    storage.save_project(project)
+    return location
+
+
+@app.post(
+    "/api/projects/{project_id}/locations/{location_id}/lock",
+    response_model=Location,
+    tags=["locations"],
+)
+async def toggle_location_lock(
+    project_id: str,
+    location_id: str,
+    payload: LockToggleRequest,
+    storage: StorageDep,
+) -> Location:
+    """Lock or unlock a location reference sheet."""
+    project = storage.load_project(project_id)
+    location = _find_location(project, location_id)
+    location.is_locked = payload.is_locked
+    storage.save_project(project)
+    return location
+
+
+@app.delete(
+    "/api/projects/{project_id}/locations/{location_id}",
+    status_code=status.HTTP_200_OK,
+    tags=["locations"],
+)
+async def delete_location(
+    project_id: str,
+    location_id: str,
+    storage: StorageDep,
+) -> dict[str, str]:
+    """Delete an unlocked location from the project and clear panel references."""
+    project = storage.load_project(project_id)
+    location = _find_location(project, location_id)
+    if location.is_locked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Location '{location.name}' is locked. Unlock before deleting.",
+        )
+
+    project.locations = [loc for loc in project.locations if loc.id != location_id]
+    for panel in project.panels:
+        if panel.location_id == location_id:
+            panel.location_id = None
+
+    storage.save_project(project)
+    return {"status": "deleted", "location_id": location_id}
+
+
+@app.post(
+    "/api/projects/{project_id}/locations/{location_id}/generate-reference",
+    response_model=Location,
+    tags=["locations"],
+)
+async def generate_location_reference(
+    project_id: str,
+    location_id: str,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+    payload: GenerateSheetRequest | None = None,
+) -> Location:
+    """Generate a wide 16:9 establishing Location Reference Sheet conditioned on StyleAnchor."""
+    project = storage.load_project(project_id)
+    location = _find_location(project, location_id)
+    if location.is_locked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Location '{location.name}' is locked. Unlock before regenerating reference sheet.",
+        )
+
+    extra = payload.extra_instructions if payload else ""
+    prompt = _build_location_prompt(project.style_anchor, location, extra_instructions=extra)
+    style_refs = _valid_style_refs(storage, project.style_anchor)
+
+    image_bytes = await ai_engine.generate_image(
+        prompt=prompt,
+        reference_images=style_refs,
+        aspect_ratio="16:9",
+    )
+
+    latest_project = storage.load_project(project_id)
+    latest_loc = _find_location(latest_project, location_id)
+    web_path = storage.save_image(
+        project_id=latest_project.id,
+        category="locations",
+        image_bytes=image_bytes,
+        filename=f"{location_id}_ref_{uuid4().hex[:8]}.png",
+    )
+    latest_loc.reference_image_path = web_path
+    storage.save_project(latest_project)
+    return latest_loc
+
+
+@app.post(
+    "/api/projects/{project_id}/locations/{location_id}/upload-reference",
+    response_model=Location,
+    tags=["locations"],
+)
+async def upload_location_reference(
+    project_id: str,
+    location_id: str,
+    storage: StorageDep,
+    file: UploadFile = File(...),
+) -> Location:
+    """Upload a custom reference image for a location."""
+    project = storage.load_project(project_id)
+    location = _find_location(project, location_id)
+    if location.is_locked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Location '{location.name}' is locked. Unlock before uploading a new reference.",
+        )
+
+    png_bytes = await _read_validated_png_upload(file)
+    web_path = storage.save_image(
+        project_id=project.id,
+        category="locations",
+        image_bytes=png_bytes,
+        filename=f"{location_id}_ref_{uuid4().hex[:8]}.png",
+    )
+    location.reference_image_path = web_path
+    storage.save_project(project)
+    return location
+
+
+# ---------------------------------------------------------------------------
+# Step 6: Comic Page Layout Persistence & 300 DPI PDF/CBZ Export Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.put(
+    "/api/projects/{project_id}/pages/{page_number}/layout",
+    response_model=Project,
+    tags=["page-layout-export"],
+)
+async def save_page_layout(
+    project_id: str,
+    page_number: int,
+    payload: PageLayoutSaveRequest,
+    storage: StorageDep,
+) -> Project:
+    """Persist grid template, slot assignments, pan/zoom framing, gutters, borders, and bubbles."""
+    if page_number < 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="page_number must be >= 1.",
+        )
+
+    pid = storage.validate_project_id(project_id)
+    with storage._get_lock(pid):
+        project = storage.load_project(pid)
+        page = next((pg for pg in project.pages if pg.page_number == page_number), None)
+        if page is None:
+            page = Page(page_number=page_number)
+            project.pages.append(page)
+            project.pages.sort(key=lambda pg: pg.page_number)
+
+        page.layout_template = payload.layout_template.strip() or "grid_2x2"
+        page.canvas_width = payload.canvas_width
+        page.canvas_height = payload.canvas_height
+        page.gutter_width = payload.gutter_width
+        page.border_thickness = payload.border_thickness
+        page.background_color = payload.background_color.strip() or "#ffffff"
+        page.border_color = payload.border_color.strip() or "#09090b"
+        page.slots = payload.slots
+        page.bubbles = payload.bubbles
+
+        return storage.save_project(project)
+
+
+@app.post(
+    "/api/projects/{project_id}/export",
+    response_model=ProjectExportResponse,
+    tags=["page-layout-export"],
+)
+async def export_comic_issue(
+    project_id: str,
+    storage: StorageDep,
+    payload: ProjectExportRequest | None = None,
+) -> ProjectExportResponse:
+    """
+    Composite all comic pages at full 300 DPI resolution (2480x3508 px default) with
+    framed panel slots, crisp ink borders, and vector-clean speech bubbles, then bundle
+    into both a multi-page PDF (`issue_01.pdf`) and a CBZ archive (`issue_01.cbz`).
+    """
+    import asyncio as _asyncio
+
+    pid = storage.validate_project_id(project_id)
+    req = payload or ProjectExportRequest()
+    exporter = ComicExporter(storage=storage, base_app_dir=BASE_DIR)
+
+    def _run_sync_export() -> ProjectExportResponse:
+        with storage._get_lock(pid):
+            project = storage.load_project(pid)
+            return exporter.export_project(project=project, request=req)
+
+    try:
+        return await _asyncio.to_thread(_run_sync_export)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+
+# ---------------------------------------------------------------------------
+# Mount Modular Workflow Routers (Steps 3-5)
+# ---------------------------------------------------------------------------
+
+app.include_router(storyboard_router)
+app.include_router(panel_studio_router)
+app.include_router(inpaint_router)
+
+
+# ---------------------------------------------------------------------------
+# Static & Workspace Asset Mounts
+# ---------------------------------------------------------------------------
+
+app.mount("/workspace", StaticFiles(directory=str(WORKSPACE_DIR)), name="workspace")
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="frontend")
+
+
+if __name__ == "__main__":
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)

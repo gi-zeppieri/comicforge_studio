@@ -1,0 +1,10 @@
+# File: requirements.txt
+# ComicForge Studio - Step 1 Backend Dependencies
+fastapi>=0.115.0
+uvicorn>=0.30.0
+google-genai>=1.0.0
+pydantic>=2.7.0
+pillow>=10.3.0
+python-multipart>=0.0.9
+rembg>=2.0.57
+onnxruntime>=1.18.0

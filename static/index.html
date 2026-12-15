@@ -1,0 +1,1146 @@
+<!DOCTYPE html>
+<!-- File: static/index.html -->
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ComicForge Studio — AI Comic Creation Suite</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bangers&family=Comic+Neue:ital,wght@0,700;1,700&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            studio: {
+              950: '#09090b',
+              900: '#111114',
+              850: '#16161a',
+              800: '#1f1f25',
+              700: '#2e2e38'
+            }
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: #09090b; }
+    ::-webkit-scrollbar-thumb { background: #27272a; border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: #3f3f46; }
+    @keyframes pulse-border {
+      0%, 100% { border-color: rgba(245, 158, 11, 0.35); }
+      50% { border-color: rgba(245, 158, 11, 0.9); }
+    }
+    .generating-card { animation: pulse-border 1.8s infinite; }
+    .panel-drag-over {
+      border-color: #f59e0b !important;
+      box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35);
+    }
+    .font-comic {
+      font-family: 'Comic Neue', 'Comic Sans MS', 'Chalkboard SE', cursive, sans-serif;
+      font-weight: 700;
+    }
+    .font-comic-burst {
+      font-family: 'Bangers', 'Comic Neue', 'Comic Sans MS', cursive, sans-serif;
+      letter-spacing: 0.03em;
+    }
+  </style>
+</head>
+<body class="bg-studio-950 text-zinc-100 min-h-screen font-sans antialiased selection:bg-amber-500/30 selection:text-amber-200 flex flex-col">
+
+  <!-- =====================================================================
+       TOP STUDIO HEADER & 4-TAB WORKFLOW BAR
+       ===================================================================== -->
+  <header class="sticky top-0 z-30 border-b border-zinc-800/90 bg-studio-950/90 backdrop-blur-md">
+    <div class="max-w-[1440px] mx-auto px-4 sm:px-6">
+      <!-- Top Row: Brand, Project Selector, New Project CTA, API Status -->
+      <div class="h-16 flex flex-wrap items-center justify-between gap-3">
+        <!-- Brand -->
+        <div class="flex items-center gap-3">
+          <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-amber-400 to-amber-600 text-zinc-950 font-black text-sm flex items-center justify-center shadow-lg shadow-amber-500/20">
+            CF
+          </div>
+          <div>
+            <div class="flex items-center gap-2">
+              <h1 class="text-base font-bold tracking-tight text-white">ComicForge Studio</h1>
+              <span class="text-[10px] uppercase tracking-widest px-2 py-0.5 rounded bg-zinc-800 text-amber-400 font-semibold border border-zinc-700/70">Studio</span>
+            </div>
+            <p class="text-xs text-zinc-400 hidden sm:block">Consistent Multi-Reference AI Comic Production</p>
+          </div>
+        </div>
+
+        <!-- Project Selector & Actions -->
+        <div class="flex items-center gap-2.5 flex-wrap">
+          <div class="flex items-center bg-studio-900 border border-zinc-800 rounded-lg px-2.5 py-1.5 gap-2">
+            <span class="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">Project</span>
+            <select id="project-selector"
+              class="bg-transparent text-sm text-zinc-100 font-medium focus:outline-none pr-2 max-w-[220px] sm:max-w-[280px] cursor-pointer">
+              <option value="">No project loaded</option>
+            </select>
+            <button id="delete-project-btn" title="Delete current project"
+              class="hidden text-zinc-500 hover:text-rose-400 transition px-1 text-xs">
+              &#x2715;
+            </button>
+          </div>
+
+          <button id="open-new-project-btn"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold px-3.5 py-2 text-xs transition shadow-sm shadow-amber-500/10">
+            <span class="text-sm leading-none font-bold">+</span>
+            <span>New Project</span>
+          </button>
+
+          <div id="health-badge"
+            class="text-xs px-3 py-1.5 rounded-full bg-zinc-900 text-zinc-400 border border-zinc-800 whitespace-nowrap">
+            Checking API...
+          </div>
+        </div>
+      </div>
+
+      <!-- Bottom Row: 4-Tab Workflow Bar -->
+      <nav class="flex items-center gap-1 overflow-x-auto pt-1 -mb-px" aria-label="Studio Workflow">
+        <button data-tab="cast-world"
+          class="workflow-tab group relative flex items-center gap-2 px-4 py-3 text-xs sm:text-sm font-semibold border-b-2 border-amber-500 text-amber-400 whitespace-nowrap transition">
+          <span class="w-5 h-5 rounded-full bg-amber-500/20 text-amber-300 text-[11px] flex items-center justify-center font-bold">1</span>
+          <span>Cast &amp; World</span>
+          <span id="badge-cast-count" class="ml-1 text-[11px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 font-mono">0</span>
+        </button>
+
+        <button data-tab="script-storyboard"
+          class="workflow-tab group relative flex items-center gap-2 px-4 py-3 text-xs sm:text-sm font-medium border-b-2 border-transparent text-zinc-400 hover:text-zinc-200 whitespace-nowrap transition">
+          <span class="w-5 h-5 rounded-full bg-zinc-800 text-zinc-400 text-[11px] flex items-center justify-center font-bold">2</span>
+          <span>Script &amp; Storyboard</span>
+          <span id="badge-storyboard-count" class="ml-1 text-[11px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 font-mono">0P &bull; 0Pn</span>
+        </button>
+
+        <button data-tab="panel-studio"
+          class="workflow-tab group relative flex items-center gap-2 px-4 py-3 text-xs sm:text-sm font-medium border-b-2 border-transparent text-zinc-400 hover:text-zinc-200 whitespace-nowrap transition">
+          <span class="w-5 h-5 rounded-full bg-zinc-800 text-zinc-400 text-[11px] flex items-center justify-center font-bold">3</span>
+          <span>Panel Studio</span>
+          <span id="badge-panel-studio-count" class="ml-1 text-[11px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 font-mono">0/0 &#x2713;</span>
+        </button>
+
+        <button data-tab="page-layout"
+          class="workflow-tab group relative flex items-center gap-2 px-4 py-3 text-xs sm:text-sm font-medium border-b-2 border-transparent text-zinc-400 hover:text-zinc-200 whitespace-nowrap transition">
+          <span class="w-5 h-5 rounded-full bg-zinc-800 text-zinc-400 text-[11px] flex items-center justify-center font-bold">4</span>
+          <span>Page Layout &amp; Export</span>
+          <span id="badge-page-layout-count" class="ml-1 text-[11px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 font-mono">0P</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <!-- =====================================================================
+       EMPTY WORKSPACE LANDING (Shown when no project exists/selected)
+       ===================================================================== -->
+  <section id="empty-workspace-view" class="hidden flex-1 flex items-center justify-center px-6 py-16">
+    <div class="max-w-md w-full bg-studio-900 border border-zinc-800 rounded-2xl p-8 text-center shadow-2xl">
+      <div class="w-14 h-14 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-400 font-black text-xl flex items-center justify-center mx-auto mb-4">
+        CF
+      </div>
+      <h2 class="text-xl font-bold text-white mb-2">Welcome to ComicForge Studio</h2>
+      <p class="text-sm text-zinc-400 mb-6 leading-relaxed">
+        Start a comic workspace to lock your global art style, generate 4-view Character Turnaround ("Soul ID") sheets, and convert scripts into multi-panel storyboards.
+      </p>
+      <button id="empty-create-project-btn"
+        class="w-full rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold py-2.5 text-sm transition">
+        + Create Your First Comic Project
+      </button>
+    </div>
+  </section>
+
+  <!-- =====================================================================
+       MAIN STUDIO WORKSPACE
+       ===================================================================== -->
+  <main id="studio-workspace" class="hidden flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-6">
+
+    <!-- Active Project Banner -->
+    <div class="mb-6 bg-studio-900/90 border border-zinc-800/90 rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-4">
+      <div class="min-w-0">
+        <div class="flex items-center gap-2.5 flex-wrap">
+          <h2 id="project-banner-title" class="text-lg font-bold text-white truncate"></h2>
+          <span id="project-banner-id" class="text-[11px] font-mono text-zinc-500 bg-zinc-950 px-2 py-0.5 rounded border border-zinc-800"></span>
+        </div>
+        <p id="project-banner-synopsis" class="text-xs text-zinc-400 mt-0.5 line-clamp-1"></p>
+      </div>
+      <div id="readiness-pills" class="flex items-center gap-2 flex-wrap text-xs"></div>
+    </div>
+
+    <!-- ===================================================================
+         TAB 1: CAST & WORLD (STYLE ANCHOR + SOUL ID + LOCATIONS)
+         =================================================================== -->
+    <div id="tab-cast-world" class="tab-panel space-y-8">
+
+      <!-- 1A. GLOBAL STYLE ANCHOR ("STYLE BIBLE") -->
+      <section class="bg-studio-900 border border-zinc-800 rounded-2xl overflow-hidden shadow-xl">
+        <div class="px-6 py-4 border-b border-zinc-800/90 flex flex-wrap items-center justify-between gap-3 bg-studio-850">
+          <div class="flex items-center gap-3">
+            <div class="w-2.5 h-2.5 rounded-full bg-amber-400"></div>
+            <div>
+              <h3 class="text-sm sm:text-base font-bold text-white">Global Style Anchor (Style Bible)</h3>
+              <p class="text-xs text-zinc-400">Every character turnaround, location sheet, and comic panel inherits this visual signature.</p>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-2.5">
+            <span id="style-lock-badge"
+              class="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1 rounded-full border">
+            </span>
+            <button id="toggle-style-lock-btn" type="button"
+              class="px-3.5 py-1.5 rounded-lg text-xs font-semibold border transition">
+            </button>
+          </div>
+        </div>
+
+        <div class="p-6 grid grid-cols-1 xl:grid-cols-12 gap-6">
+          <!-- Left 7 Cols: Style Form -->
+          <form id="style-form" class="xl:col-span-7 space-y-4">
+            <div class="flex items-center gap-1.5 flex-wrap">
+              <span class="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold mr-1">Presets:</span>
+              <button type="button" data-style-preset="modern_graphic"
+                class="style-preset-btn text-xs px-2.5 py-1 rounded-md bg-zinc-800/90 hover:bg-zinc-700 text-zinc-300 border border-zinc-700/60 transition">
+                Modern Graphic Novel
+              </button>
+              <button type="button" data-style-preset="seinen_manga"
+                class="style-preset-btn text-xs px-2.5 py-1 rounded-md bg-zinc-800/90 hover:bg-zinc-700 text-zinc-300 border border-zinc-700/60 transition">
+                Seinen Manga Ink
+              </button>
+              <button type="button" data-style-preset="ligne_claire"
+                class="style-preset-btn text-xs px-2.5 py-1 rounded-md bg-zinc-800/90 hover:bg-zinc-700 text-zinc-300 border border-zinc-700/60 transition">
+                Ligne Claire
+              </button>
+              <button type="button" data-style-preset="cyberpunk_noir"
+                class="style-preset-btn text-xs px-2.5 py-1 rounded-md bg-zinc-800/90 hover:bg-zinc-700 text-zinc-300 border border-zinc-700/60 transition">
+                Cyberpunk Noir
+              </button>
+              <button type="button" data-style-preset="indie_watercolor"
+                class="style-preset-btn text-xs px-2.5 py-1 rounded-md bg-zinc-800/90 hover:bg-zinc-700 text-zinc-300 border border-zinc-700/60 transition">
+                Watercolor Indie
+              </button>
+            </div>
+
+            <div>
+              <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Art Style &amp; Medium</label>
+              <textarea id="style-art-style" rows="2" required
+                placeholder="e.g. Modern graphic novel, crisp hand-inked contours, expressive cel-shading..."
+                class="style-input w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500 disabled:opacity-60"></textarea>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Color Palette</label>
+                <input id="style-color-palette" type="text"
+                  placeholder="e.g. High-contrast warm amber & deep indigo shadows"
+                  class="style-input w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500 disabled:opacity-60" />
+              </div>
+              <div>
+                <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Lighting Mood</label>
+                <input id="style-lighting-mood" type="text"
+                  placeholder="e.g. Dramatic rim lighting, atmospheric volumetric haze"
+                  class="style-input w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500 disabled:opacity-60" />
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Line Weight</label>
+                <select id="style-line-weight"
+                  class="style-input w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500 disabled:opacity-60">
+                  <option value="fine_line">Fine Precision Pen</option>
+                  <option value="medium_ink">Medium Comic Ink</option>
+                  <option value="heavy_brush">Heavy Brush &amp; Spot Blacks</option>
+                  <option value="sketchy_graphite">Expressive Rough Ink</option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Shading Style</label>
+                <select id="style-shading-style"
+                  class="style-input w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500 disabled:opacity-60">
+                  <option value="cel_shaded">Crisp Cel-Shaded</option>
+                  <option value="halftone">Vintage Halftone Dots</option>
+                  <option value="crosshatching">Ink Crosshatching</option>
+                  <option value="screentone_bw">Monochrome Manga Screentone</option>
+                  <option value="painterly">Painterly Wash</option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Default Panel Ratio</label>
+                <select id="style-aspect-ratio"
+                  class="style-input w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500 disabled:opacity-60">
+                  <option value="3:4">3:4 (Standard Portrait Panel)</option>
+                  <option value="1:1">1:1 (Square Panel)</option>
+                  <option value="4:3">4:3 (Landscape Panel)</option>
+                  <option value="16:9">16:9 (Cinematic Widescreen)</option>
+                  <option value="9:16">9:16 (Vertical Webtoon)</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Negative Prompt (Suppressed Artifacts)</label>
+              <input id="style-negative-prompt" type="text"
+                class="style-input w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2 text-xs font-mono text-zinc-300 focus:outline-none focus:border-amber-500 disabled:opacity-60" />
+            </div>
+
+            <div class="pt-1 flex items-center gap-3">
+              <button id="save-style-btn" type="submit"
+                class="rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:pointer-events-none text-zinc-950 font-semibold px-5 py-2 text-xs transition">
+                Save Style Settings
+              </button>
+              <span id="style-save-hint" class="text-xs text-zinc-500"></span>
+            </div>
+          </form>
+
+          <!-- Right 5 Cols: Visual Style Reference Anchors -->
+          <div class="xl:col-span-5 bg-zinc-950/70 border border-zinc-800/90 rounded-xl p-4 flex flex-col justify-between space-y-4">
+            <div>
+              <div class="flex items-center justify-between mb-2">
+                <h4 class="text-xs uppercase tracking-wider text-zinc-300 font-bold">Style Reference Anchor Images</h4>
+                <span id="style-ref-count" class="text-[11px] font-mono text-zinc-500">0 refs</span>
+              </div>
+              <p class="text-xs text-zinc-400 mb-3">
+                Optional reference frames passed directly to Gemini as multimodal style anchors whenever characters, locations, or panels are drawn.
+              </p>
+              <div id="style-refs-grid" class="grid grid-cols-2 gap-2.5 min-h-[120px]"></div>
+            </div>
+
+            <div id="style-ref-controls" class="space-y-2.5 pt-3 border-t border-zinc-800/80">
+              <div class="flex gap-2">
+                <input id="style-sample-prompt" type="text"
+                  placeholder="Optional subject for AI style test frame (e.g. Rainy rooftop alley at dusk)..."
+                  class="flex-1 rounded-lg bg-studio-900 border border-zinc-800 px-3 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-amber-500" />
+                <button id="generate-style-ref-btn" type="button"
+                  class="rounded-lg bg-zinc-800 hover:bg-zinc-700 text-amber-300 border border-amber-500/30 font-semibold px-3 py-1.5 text-xs whitespace-nowrap transition">
+                  &#x2728; Generate Sample
+                </button>
+              </div>
+
+              <div class="flex items-center justify-between">
+                <label class="inline-flex items-center gap-2 text-xs text-zinc-300 hover:text-white cursor-pointer bg-studio-900 hover:bg-zinc-800 border border-zinc-800 px-3 py-1.5 rounded-lg transition">
+                  <span>&#x1F4E4; Upload Style Reference Image</span>
+                  <input id="upload-style-ref-input" type="file" accept="image/*" class="hidden" />
+                </label>
+                <span class="text-[11px] text-zinc-500">PNG / JPG / WEBP</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 1B. CHARACTER CREATOR & SOUL ID TURNAROUND GRID -->
+      <section class="space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div class="flex items-center gap-2.5">
+              <h3 class="text-base sm:text-lg font-bold text-white">Character Cast &amp; Soul ID Turnarounds</h3>
+              <span id="cast-summary-pill" class="text-xs px-2.5 py-0.5 rounded-full bg-zinc-900 border border-zinc-800 text-zinc-400 font-mono"></span>
+            </div>
+            <p class="text-xs text-zinc-400">
+              Generate 4-view Character Turnaround Sheets (front, 3/4, side profile, back) on a neutral studio background, refine if needed, and lock each character's visual identity.
+            </p>
+          </div>
+          <button id="toggle-new-char-form-btn" type="button"
+            class="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold px-4 py-2 text-xs transition shadow-sm">
+            <span class="text-sm font-bold leading-none">+</span>
+            <span>New Character</span>
+          </button>
+        </div>
+
+        <!-- Collapsible New Character Creator Form -->
+        <form id="new-character-form" class="hidden bg-studio-900 border border-amber-500/40 rounded-2xl p-5 space-y-4 shadow-xl">
+          <div class="flex items-center justify-between border-b border-zinc-800 pb-3">
+            <h4 class="text-sm font-bold text-amber-400">Create Cast Member (Soul ID)</h4>
+            <button type="button" id="close-new-char-form-btn" class="text-xs text-zinc-400 hover:text-zinc-200">Close &#x2715;</button>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Character Name *</label>
+              <input id="char-name-input" type="text" required placeholder="e.g. Akira Vance"
+                class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500" />
+            </div>
+            <div>
+              <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Immutable Physical Traits *</label>
+              <input id="char-traits-input" type="text" required
+                placeholder="e.g. Female, mid-20s, sharp silver bob haircut, amber cybernetic left eye, thin scar across nose bridge, athletic build"
+                class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500" />
+            </div>
+            <div>
+              <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Default Outfit &amp; Gear *</label>
+              <input id="char-outfit-input" type="text" required
+                placeholder="e.g. Cropped crimson bomber jacket with high tech collar, charcoal tactical cargo pants, fingerless gloves, heavy boots"
+                class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500" />
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <label class="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+              <input id="char-autogen-checkbox" type="checkbox" checked
+                class="rounded bg-zinc-950 border-zinc-700 text-amber-500 focus:ring-amber-500" />
+              <span>Immediately generate 4-View Character Turnaround Sheet using Style Anchor</span>
+            </label>
+
+            <button type="submit"
+              class="rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold px-5 py-2 text-xs transition">
+              Create Character
+            </button>
+          </div>
+        </form>
+
+        <!-- Character Card Grid -->
+        <div id="character-grid" class="grid grid-cols-1 lg:grid-cols-2 gap-6"></div>
+      </section>
+
+      <!-- 1C. LOCATION REFERENCE GRID -->
+      <section class="space-y-4 pt-4 border-t border-zinc-800/80">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div class="flex items-center gap-2.5">
+              <h3 class="text-base sm:text-lg font-bold text-white">World &amp; Recurring Location Sheets</h3>
+              <span id="location-summary-pill" class="text-xs px-2.5 py-0.5 rounded-full bg-zinc-900 border border-zinc-800 text-zinc-400 font-mono"></span>
+            </div>
+            <p class="text-xs text-zinc-400">
+              Establish recurring environments, spatial geometry, and lighting anchors so background continuity holds across every panel.
+            </p>
+          </div>
+          <button id="toggle-new-loc-form-btn" type="button"
+            class="inline-flex items-center gap-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-100 border border-zinc-700 font-semibold px-4 py-2 text-xs transition">
+            <span class="text-sm font-bold leading-none text-amber-400">+</span>
+            <span>New Location</span>
+          </button>
+        </div>
+
+        <!-- Collapsible New Location Form -->
+        <form id="new-location-form" class="hidden bg-studio-900 border border-zinc-700 rounded-2xl p-5 space-y-4 shadow-xl">
+          <div class="flex items-center justify-between border-b border-zinc-800 pb-3">
+            <h4 class="text-sm font-bold text-amber-400">Create Recurring Location</h4>
+            <button type="button" id="close-new-loc-form-btn" class="text-xs text-zinc-400 hover:text-zinc-200">Close &#x2715;</button>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Location Name *</label>
+              <input id="loc-name-input" type="text" required placeholder="e.g. Sector 9 Ramen Bar"
+                class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500" />
+            </div>
+            <div class="md:col-span-2">
+              <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Architectural &amp; Atmospheric Description *</label>
+              <input id="loc-desc-input" type="text" required
+                placeholder="e.g. Narrow rain-slicked neon alley stall with red paper lanterns, stainless steel counter, rising steam, holographic kanji signs overhead, night"
+                class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500" />
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <label class="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+              <input id="loc-autogen-checkbox" type="checkbox" checked
+                class="rounded bg-zinc-950 border-zinc-700 text-amber-500 focus:ring-amber-500" />
+              <span>Immediately generate 16:9 Establishing Location Sheet using Style Anchor</span>
+            </label>
+
+            <button type="submit"
+              class="rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold px-5 py-2 text-xs transition">
+              Create Location
+            </button>
+          </div>
+        </form>
+
+        <!-- Location Card Grid -->
+        <div id="location-grid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6"></div>
+      </section>
+    </div>
+
+    <!-- ===================================================================
+         TAB 2: SCRIPT & STORYBOARD (SPLIT VIEW: SCRIPT EDITOR + PLANNER)
+         =================================================================== -->
+    <div id="tab-script-storyboard" class="tab-panel hidden">
+      <!-- Autocomplete Datalist for Dialogue Speakers -->
+      <datalist id="storyboard-speaker-datalist"></datalist>
+
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+
+        <!-- LEFT PANE (5 COLS): SCRIPT EDITOR & GEMINI 4 CARBON DIRECTOR -->
+        <section class="xl:col-span-5 xl:sticky xl:top-32 bg-studio-900 border border-zinc-800 rounded-2xl overflow-hidden shadow-xl flex flex-col">
+          <!-- Header -->
+          <div class="px-5 py-3.5 border-b border-zinc-800/90 bg-studio-850 flex items-center justify-between gap-2">
+            <div>
+              <div class="flex items-center gap-2">
+                <span class="w-2 h-2 rounded-full bg-amber-400"></span>
+                <h3 class="text-sm font-bold text-white">Story &amp; Script Editor</h3>
+              </div>
+              <p class="text-[11px] text-zinc-400 mt-0.5">Write raw prose or comic script; Gemini 4 Carbon routes Cast &amp; World IDs.</p>
+            </div>
+            <div class="flex items-center gap-2">
+              <span id="script-draft-status" class="text-[11px] font-mono text-zinc-500">Synced</span>
+              <button id="save-script-draft-btn" type="button"
+                class="rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 px-2.5 py-1 text-xs font-medium transition">
+                Save Draft
+              </button>
+            </div>
+          </div>
+
+          <!-- Cast & World Quick-Insert Roster Bar -->
+          <div class="px-5 py-3 bg-zinc-950/60 border-b border-zinc-800/80 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-[10px] uppercase tracking-wider font-bold text-zinc-500">Available Cast &amp; World (Click chip to insert name)</span>
+              <button id="insert-sample-script-btn" type="button"
+                class="text-[11px] text-amber-400 hover:text-amber-300 font-semibold transition">
+                + Load Sample Script
+              </button>
+            </div>
+            <div id="script-cast-world-chips" class="flex flex-wrap gap-1.5"></div>
+          </div>
+
+          <!-- Script Textarea -->
+          <div class="p-4 flex-1 flex flex-col">
+            <textarea id="script-editor-textarea" rows="16"
+              placeholder="Write or paste your story prose or comic script here...
+
+Example:
+Midnight rain hammers Sector 9 Ramen Bar. Akira steps beneath the red lanterns, rainwater dripping from her collar.
+AKIRA: Keep the broth warm, Kenji. We have company.
+Behind the counter, Kenji glances up sharply through rising steam.
+KENJI (THOUGHT): Automated drones on the upper rail... they tracked her signal."
+              class="w-full min-h-[320px] rounded-xl bg-zinc-950 border border-zinc-800 px-4 py-3 text-sm text-zinc-100 font-mono leading-relaxed focus:outline-none focus:border-amber-500 resize-y"></textarea>
+
+            <div class="mt-2 flex items-center justify-between text-[11px] text-zinc-500 font-mono px-1">
+              <span id="script-word-count">0 words &bull; 0 lines</span>
+              <span>3–6 panels/page auto-paced</span>
+            </div>
+          </div>
+
+          <!-- Director Settings & Generate CTA -->
+          <div class="px-5 py-4 bg-studio-850 border-t border-zinc-800/90 space-y-3.5">
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label for="script-target-pages" class="block text-[10px] uppercase tracking-wider text-zinc-400 font-bold mb-1">
+                  Target Page Count
+                </label>
+                <div class="flex items-center bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-1.5">
+                  <input id="script-target-pages" type="number" min="1" max="30" value="1"
+                    class="w-full bg-transparent text-sm font-semibold text-zinc-100 focus:outline-none" />
+                  <span class="text-[11px] text-zinc-500 whitespace-nowrap ml-2">page(s)</span>
+                </div>
+              </div>
+
+              <div>
+                <label for="script-parse-mode" class="block text-[10px] uppercase tracking-wider text-zinc-400 font-bold mb-1">
+                  Storyboard Mode
+                </label>
+                <select id="script-parse-mode"
+                  class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3 py-2 text-xs font-medium text-zinc-200 focus:outline-none focus:border-amber-500">
+                  <option value="replace">Replace Storyboard</option>
+                  <option value="append">Append as New Pages</option>
+                </select>
+              </div>
+            </div>
+
+            <label class="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+              <input id="script-locked-only" type="checkbox"
+                class="rounded bg-zinc-950 border-zinc-700 text-amber-500 focus:ring-amber-500" />
+              <span>Route strictly to <strong>Locked</strong> Characters &amp; Locations only</span>
+            </label>
+
+            <button id="generate-storyboard-btn" type="button"
+              class="w-full rounded-xl bg-gradient-to-r from-amber-500 to-amber-400 hover:from-amber-400 hover:to-amber-300 disabled:opacity-50 disabled:pointer-events-none text-zinc-950 font-bold py-2.5 px-4 text-xs sm:text-sm shadow-lg shadow-amber-500/15 transition flex items-center justify-center gap-2">
+              <span>&#x2728; Generate Storyboard Plan</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- RIGHT PANE (7 COLS): EDITABLE PAGE & PANEL STORYBOARD CARDS -->
+        <section class="xl:col-span-7 space-y-5">
+          <!-- Storyboard Action & Summary Bar -->
+          <div class="bg-studio-900 border border-zinc-800 rounded-2xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg">
+            <div>
+              <div class="flex items-center gap-2.5">
+                <h3 class="text-sm sm:text-base font-bold text-white">Production Storyboard &amp; Reference Routing</h3>
+                <span id="storyboard-stats-pill"
+                  class="text-[11px] font-mono px-2.5 py-0.5 rounded-full bg-zinc-950 border border-zinc-800 text-amber-300">
+                  0 pages &bull; 0 panels
+                </span>
+              </div>
+              <p class="text-xs text-zinc-400 mt-0.5">
+                Tweak visual prompts, toggle character reference pills, adjust dialogue bubbles, and drag or arrow-sort panels before rendering art.
+              </p>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <button id="add-blank-page-btn" type="button"
+                class="rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-100 border border-zinc-700 px-3.5 py-2 text-xs font-semibold transition">
+                + Add Blank Page
+              </button>
+              <button id="goto-panel-studio-btn" type="button"
+                onclick="window.switchStudioTab('panel-studio')"
+                class="rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 px-3.5 py-2 text-xs font-semibold transition">
+                3. Panel Studio &rarr;
+              </button>
+            </div>
+          </div>
+
+          <!-- Parsing Progress Banner (Shown while Gemini 4 Carbon is decomposing script) -->
+          <div id="storyboard-loading-banner"
+            class="hidden bg-studio-900 border border-amber-500/60 generating-card rounded-2xl p-6 flex items-center gap-4 shadow-xl">
+            <div class="w-9 h-9 border-2 border-amber-400 border-t-transparent rounded-full animate-spin shrink-0"></div>
+            <div>
+              <h4 class="text-sm font-bold text-amber-300">Gemini 4 Carbon is building your Storyboard Plan...</h4>
+              <p class="text-xs text-zinc-400 mt-0.5">
+                Pacing 3–6 panels per page, writing trait-clean camera &amp; staging prompts, mapping Cast/Location IDs, and extracting speech bubbles.
+              </p>
+            </div>
+          </div>
+
+          <!-- Dynamic Pages & Panel Cards Container -->
+          <div id="storyboard-pages-container" class="space-y-6"></div>
+        </section>
+
+      </div>
+    </div>
+
+    <!-- ===================================================================
+         TAB 3: PANEL STUDIO (MULTI-REFERENCE GENERATOR & VISUAL QA LOOP)
+         =================================================================== -->
+    <div id="tab-panel-studio" class="tab-panel hidden space-y-5">
+
+      <!-- Top Production Summary & Batch Action Bar -->
+      <section class="bg-studio-900 border border-zinc-800 rounded-2xl p-5 shadow-xl space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-4">
+          <div class="space-y-1">
+            <div class="flex items-center gap-2.5 flex-wrap">
+              <span class="w-2.5 h-2.5 rounded-full bg-amber-400"></span>
+              <h3 class="text-base sm:text-lg font-bold text-white">Multi-Reference Panel Studio &amp; Visual QA</h3>
+              <span id="ps-approval-pill"
+                class="text-[11px] font-mono px-2.5 py-0.5 rounded-full bg-zinc-950 border border-zinc-800 text-amber-300">
+                0 / 0 approved
+              </span>
+            </div>
+            <p class="text-xs text-zinc-400">
+              Renders 1–4 parallel candidate variations anchored on Priority References (1. Locked Soul IDs &rarr; 2. Location &rarr; 3. StyleAnchor &rarr; 4. Previous Panel Continuity) with Gemini 4 Carbon drift inspection &amp; 1-Click Auto-Fix.
+            </p>
+          </div>
+
+          <div class="flex items-center gap-2 flex-wrap">
+            <button id="ps-batch-render-btn" type="button"
+              class="rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:pointer-events-none text-zinc-950 font-bold px-4 py-2 text-xs transition shadow-sm shadow-amber-500/10">
+              &#x2728; Render Unrendered Panels
+            </button>
+            <button id="ps-batch-qa-btn" type="button"
+              class="rounded-xl bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 disabled:pointer-events-none text-zinc-100 border border-zinc-700 font-semibold px-3.5 py-2 text-xs transition">
+              &#x1F50D; Run QA on Visible
+            </button>
+            <button id="ps-goto-layout-btn" type="button"
+              onclick="window.switchStudioTab('page-layout')"
+              class="rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 font-semibold px-3.5 py-2 text-xs transition">
+              4. Page Layout &amp; Export &rarr;
+            </button>
+          </div>
+        </div>
+
+        <!-- Approval Progress Bar -->
+        <div class="w-full h-1.5 bg-zinc-950 rounded-full overflow-hidden border border-zinc-800/80">
+          <div id="ps-approval-progress-bar"
+            class="h-full bg-gradient-to-r from-amber-500 to-emerald-400 transition-all duration-300"
+            style="width: 0%"></div>
+        </div>
+
+        <!-- Page Filter Bar & Status Filter Pills -->
+        <div class="pt-1 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80">
+          <div class="flex items-center gap-1.5 flex-wrap">
+            <span class="text-[10px] uppercase tracking-wider text-zinc-500 font-bold mr-1">Pages:</span>
+            <div id="ps-page-filter-bar" class="flex items-center gap-1.5 flex-wrap"></div>
+          </div>
+
+          <div class="flex items-center gap-1.5 flex-wrap">
+            <span class="text-[10px] uppercase tracking-wider text-zinc-500 font-bold mr-1">Filter:</span>
+            <div id="ps-status-filter-bar" class="flex items-center gap-1.5 flex-wrap"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel Production Cards Container -->
+      <div id="ps-cards-container" class="space-y-6"></div>
+    </div>
+
+    <!-- ===================================================================
+         TAB 4: PAGE LAYOUT, SPEECH BUBBLE EDITOR & 300 DPI PDF/CBZ EXPORTER
+         =================================================================== -->
+    <div id="tab-page-layout" class="tab-panel hidden space-y-5">
+
+      <!-- Top Bar: Page Switcher, Grid Template, Gutter/Border Controls & Save Layout -->
+      <section class="bg-studio-900 border border-zinc-800 rounded-2xl p-4 sm:p-5 shadow-xl space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5 flex-wrap">
+            <span class="w-2.5 h-2.5 rounded-full bg-amber-400"></span>
+            <h3 class="text-base sm:text-lg font-bold text-white">Comic Page Assembler &amp; 300 DPI Print Exporter</h3>
+            <span id="pl-resolution-badge"
+              class="text-[11px] font-mono px-2.5 py-0.5 rounded-full bg-zinc-950 border border-zinc-800 text-amber-300">
+              2480 &times; 3508 px &bull; 300 DPI
+            </span>
+            <span id="pl-dirty-indicator" class="text-xs font-mono text-zinc-500">Saved</span>
+          </div>
+
+          <div class="flex items-center gap-2 flex-wrap">
+            <button id="pl-autofill-slots-btn" type="button"
+              title="Auto-assign this page's panels into grid slots in reading order"
+              class="rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 font-semibold px-3.5 py-2 text-xs transition">
+              &#x26A1; Auto-Fill Page Slots
+            </button>
+            <button id="pl-save-layout-btn" type="button"
+              class="rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold px-4 py-2 text-xs transition shadow-sm shadow-amber-500/15">
+              &#x1F4BE; Save Page Layout
+            </button>
+          </div>
+        </div>
+
+        <!-- Page Pills + Grid Template + Gutter & Border Sliders -->
+        <div class="pt-3 border-t border-zinc-800/80 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+          <!-- Page Switcher Pills (4 cols) -->
+          <div class="lg:col-span-4 flex items-center gap-1.5 flex-wrap">
+            <span class="text-[10px] uppercase tracking-wider text-zinc-500 font-bold mr-1">Page:</span>
+            <div id="pl-page-pills" class="flex items-center gap-1.5 flex-wrap"></div>
+            <button id="pl-add-page-btn" type="button"
+              title="Append a new comic page"
+              class="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-amber-300 border border-zinc-800 text-xs font-bold transition">
+              + Page
+            </button>
+          </div>
+
+          <!-- Grid Template Selector (3 cols) -->
+          <div class="lg:col-span-3 flex items-center gap-2">
+            <label for="pl-template-select" class="text-[10px] uppercase tracking-wider text-zinc-400 font-bold whitespace-nowrap">
+              Template
+            </label>
+            <select id="pl-template-select"
+              class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-100 focus:outline-none focus:border-amber-500">
+              <option value="grid_2x2">2x2 Classic (4 Panels)</option>
+              <option value="action_3x2">3x2 Action (6 Panels)</option>
+              <option value="manga_asymmetric">Manga Asymmetric (5 Panels)</option>
+              <option value="webtoon_vertical">Webtoon Vertical Strip (4 Panels)</option>
+              <option value="vertical_3">Wide 3-Tier Stack (3 Panels)</option>
+              <option value="splash_1">Full-Page Splash (1 Panel)</option>
+            </select>
+          </div>
+
+          <!-- Gutter Width & Border Thickness Sliders + Paper Tone (5 cols) -->
+          <div class="lg:col-span-5 grid grid-cols-1 sm:grid-cols-3 gap-3 items-center">
+            <div class="bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-1.5">
+              <div class="flex items-center justify-between text-[10px] uppercase tracking-wider text-zinc-400 font-bold">
+                <span>Gutter</span>
+                <span id="pl-gutter-val" class="font-mono text-amber-300">36px</span>
+              </div>
+              <input id="pl-gutter-slider" type="range" min="0" max="120" step="2" value="36"
+                class="w-full accent-amber-500 cursor-pointer h-1.5 mt-1" />
+            </div>
+
+            <div class="bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-1.5">
+              <div class="flex items-center justify-between text-[10px] uppercase tracking-wider text-zinc-400 font-bold">
+                <span>Border</span>
+                <span id="pl-border-val" class="font-mono text-amber-300">8px</span>
+              </div>
+              <input id="pl-border-slider" type="range" min="0" max="32" step="1" value="8"
+                class="w-full accent-amber-500 cursor-pointer h-1.5 mt-1" />
+            </div>
+
+            <div class="bg-zinc-950 border border-zinc-800 rounded-xl px-2.5 py-1.5 flex items-center justify-between gap-2">
+              <span class="text-[10px] uppercase tracking-wider text-zinc-400 font-bold">Paper</span>
+              <div class="flex items-center gap-1.5">
+                <button type="button" data-pl-paper="#ffffff" data-pl-ink="#09090b"
+                  title="Classic Print White Paper + Black Ink Borders"
+                  class="w-5 h-5 rounded-full bg-white border-2 border-amber-500 shadow"></button>
+                <button type="button" data-pl-paper="#f5f0e6" data-pl-ink="#18181b"
+                  title="Vintage Newsprint Ivory + Charcoal Ink"
+                  class="w-5 h-5 rounded-full bg-[#f5f0e6] border border-zinc-600"></button>
+                <button type="button" data-pl-paper="#09090b" data-pl-ink="#f4f4f5"
+                  title="Noir / Dark Webtoon Page + Light Borders"
+                  class="w-5 h-5 rounded-full bg-zinc-950 border border-zinc-500"></button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Main Split Studio: Left Interactive 2480x3508 Page Canvas (7 cols) | Right Inspectors & Exporter (5 cols) -->
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+
+        <!-- LEFT 7 COLS: Scaled 300 DPI Interactive Comic Page Canvas -->
+        <section class="xl:col-span-7 bg-studio-900 border border-zinc-800 rounded-2xl overflow-hidden shadow-2xl flex flex-col">
+          <!-- Stage Header Bar -->
+          <div class="px-4 py-2.5 bg-studio-850 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div class="flex items-center gap-2">
+              <span id="pl-stage-hint" class="text-zinc-400">
+                Click any slot to assign &amp; frame art &bull; Drag speech bubbles, resize corners, or drag tail tips
+              </span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <span class="text-[10px] uppercase tracking-wider text-zinc-500 font-bold">View:</span>
+              <button type="button" data-pl-view-zoom="fit"
+                class="pl-zoom-btn px-2 py-0.5 rounded bg-amber-500 text-zinc-950 font-bold text-[11px]">
+                Fit
+              </button>
+              <button type="button" data-pl-view-zoom="0.22"
+                class="pl-zoom-btn px-2 py-0.5 rounded bg-zinc-900 text-zinc-300 border border-zinc-800 text-[11px]">
+                22%
+              </button>
+              <button type="button" data-pl-view-zoom="0.30"
+                class="pl-zoom-btn px-2 py-0.5 rounded bg-zinc-900 text-zinc-300 border border-zinc-800 text-[11px]">
+                30%
+              </button>
+            </div>
+          </div>
+
+          <!-- Scaled Page Stage Container -->
+          <div id="pl-stage-viewport"
+            class="relative bg-zinc-950/90 p-4 sm:p-6 flex items-center justify-center overflow-auto min-h-[560px]">
+            <!-- The 2480x3508 Virtual Page (scaled smoothly via JS) -->
+            <div id="pl-page-canvas"
+              class="relative shadow-2xl select-none transition-colors duration-150 overflow-hidden"
+              style="width: 546px; height: 772px; background-color: #ffffff;">
+              <!-- Layer 1: Grid Panel Slots -->
+              <div id="pl-slots-layer" class="absolute inset-0"></div>
+
+              <!-- Layer 2: Vector SVG Speech Bubble Shapes & Tails (viewBox 0 0 2480 3508) -->
+              <svg id="pl-bubbles-svg"
+                viewBox="0 0 2480 3508"
+                preserveAspectRatio="none"
+                class="absolute inset-0 w-full h-full pointer-events-none z-10"></svg>
+
+              <!-- Layer 3: Interactive Speech Bubble Text, Drag, Resize & Tail Handles -->
+              <div id="pl-bubbles-dom" class="absolute inset-0 pointer-events-none z-20"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- RIGHT 5 COLS: Slot Framing & Panel Picker + Speech Bubble Editor + 300 DPI PDF/CBZ Exporter -->
+        <aside class="xl:col-span-5 space-y-5">
+
+          <!-- 1. Grid Slot Inspector & Approved Panel Assignment -->
+          <section class="bg-studio-900 border border-zinc-800 rounded-2xl p-4 sm:p-5 shadow-xl space-y-3.5">
+            <div class="flex items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
+              <div>
+                <h4 class="text-sm font-bold text-white flex items-center gap-2">
+                  <span>1. Grid Slot &amp; Artwork Framing</span>
+                  <span id="pl-active-slot-badge"
+                    class="text-[11px] font-mono px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                    Slot #1
+                  </span>
+                </h4>
+                <p class="text-[11px] text-zinc-400 mt-0.5">Click a grid slot on the page, choose an approved panel, and pan/zoom to frame.</p>
+              </div>
+              <button id="pl-clear-slot-btn" type="button"
+                class="rounded-lg bg-zinc-950 hover:bg-rose-950 text-zinc-400 hover:text-rose-300 border border-zinc-800 px-2.5 py-1 text-xs font-medium transition">
+                Clear Slot
+              </button>
+            </div>
+
+            <!-- Pan & Zoom Sliders -->
+            <div id="pl-slot-framing-controls" class="grid grid-cols-3 gap-2.5">
+              <div class="bg-zinc-950 border border-zinc-800 rounded-xl px-2.5 py-2">
+                <div class="flex items-center justify-between text-[10px] uppercase font-bold text-zinc-400">
+                  <span>Zoom</span>
+                  <span id="pl-slot-zoom-val" class="font-mono text-amber-300">1.00x</span>
+                </div>
+                <input id="pl-slot-zoom" type="range" min="0.60" max="3.00" step="0.05" value="1.00"
+                  class="w-full accent-amber-500 cursor-pointer h-1.5 mt-1.5" />
+              </div>
+
+              <div class="bg-zinc-950 border border-zinc-800 rounded-xl px-2.5 py-2">
+                <div class="flex items-center justify-between text-[10px] uppercase font-bold text-zinc-400">
+                  <span>Pan X</span>
+                  <span id="pl-slot-panx-val" class="font-mono text-amber-300">0%</span>
+                </div>
+                <input id="pl-slot-panx" type="range" min="-100" max="100" step="1" value="0"
+                  class="w-full accent-amber-500 cursor-pointer h-1.5 mt-1.5" />
+              </div>
+
+              <div class="bg-zinc-950 border border-zinc-800 rounded-xl px-2.5 py-2">
+                <div class="flex items-center justify-between text-[10px] uppercase font-bold text-zinc-400">
+                  <span>Pan Y</span>
+                  <span id="pl-slot-pany-val" class="font-mono text-amber-300">0%</span>
+                </div>
+                <input id="pl-slot-pany" type="range" min="-100" max="100" step="1" value="0"
+                  class="w-full accent-amber-500 cursor-pointer h-1.5 mt-1.5" />
+              </div>
+            </div>
+
+            <div class="flex items-center justify-between text-xs">
+              <label class="inline-flex items-center gap-1.5 text-[11px] text-zinc-400 cursor-pointer select-none">
+                <input id="pl-show-unapproved-toggle" type="checkbox" checked
+                  class="rounded bg-zinc-950 border-zinc-700 text-amber-500 focus:ring-amber-500" />
+                <span>Include unapproved candidate takes</span>
+              </label>
+              <button id="pl-reset-framing-btn" type="button"
+                class="text-[11px] text-amber-400 hover:text-amber-300 font-semibold">
+                Reset Framing
+              </button>
+            </div>
+
+            <!-- Approved Panel Thumbnail Tray -->
+            <div id="pl-approved-panels-tray"
+              class="grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-48 overflow-y-auto pr-1"></div>
+          </section>
+
+          <!-- 2. Speech Bubble & Lettering Inspector -->
+          <section class="bg-studio-900 border border-zinc-800 rounded-2xl p-4 sm:p-5 shadow-xl space-y-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
+              <div>
+                <h4 class="text-sm font-bold text-white">2. Speech Bubble &amp; Lettering Editor</h4>
+                <p class="text-[11px] text-zinc-400 mt-0.5">Select any bubble on the page to edit style, comic text, or tail pointer.</p>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <button id="pl-add-bubble-btn" type="button"
+                  class="rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold px-3 py-1 text-xs transition">
+                  + Add Bubble
+                </button>
+              </div>
+            </div>
+
+            <!-- Empty state when no bubble is selected -->
+            <div id="pl-bubble-empty-hint" class="rounded-xl bg-zinc-950/70 border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-400">
+              Click any speech bubble on the canvas to edit it, or click <strong class="text-amber-300">+ Add Bubble</strong>.
+            </div>
+
+            <!-- Active Bubble Controls -->
+            <div id="pl-bubble-editor-fields" class="hidden space-y-3">
+              <!-- 4 Style Switcher Buttons -->
+              <div>
+                <span class="block text-[10px] uppercase tracking-wider font-bold text-zinc-400 mb-1.5">Bubble Style</span>
+                <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5" id="pl-bubble-style-btns">
+                  <button type="button" data-pl-btype="speech"
+                    class="rounded-lg px-2 py-1.5 text-[11px] font-bold border transition">
+                    Speech Oval
+                  </button>
+                  <button type="button" data-pl-btype="thought"
+                    class="rounded-lg px-2 py-1.5 text-[11px] font-bold border transition">
+                    Thought Cloud
+                  </button>
+                  <button type="button" data-pl-btype="narration"
+                    class="rounded-lg px-2 py-1.5 text-[11px] font-bold border transition">
+                    Narration Box
+                  </button>
+                  <button type="button" data-pl-btype="shout"
+                    class="rounded-lg px-2 py-1.5 text-[11px] font-bold border transition">
+                    Shout Burst
+                  </button>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label class="block text-[10px] uppercase tracking-wider font-bold text-zinc-400 mb-1">Speaker</label>
+                  <input id="pl-bubble-speaker" type="text" placeholder="Character / NARRATOR"
+                    class="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-amber-500" />
+                </div>
+                <div>
+                  <div class="flex items-center justify-between text-[10px] uppercase tracking-wider font-bold text-zinc-400 mb-1">
+                    <span>Font Scale</span>
+                    <span id="pl-bubble-fontscale-val" class="font-mono text-amber-300">1.00x</span>
+                  </div>
+                  <input id="pl-bubble-fontscale" type="range" min="0.60" max="2.00" step="0.05" value="1.00"
+                    class="w-full accent-amber-500 cursor-pointer mt-1.5" />
+                </div>
+              </div>
+
+              <div>
+                <label class="block text-[10px] uppercase tracking-wider font-bold text-zinc-400 mb-1">Lettering Text (Comic Web Font)</label>
+                <textarea id="pl-bubble-text" rows="2"
+                  placeholder="Type comic dialogue, thought, or narration..."
+                  class="font-comic w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3 py-2 text-sm text-zinc-100 tracking-wide focus:outline-none focus:border-amber-500"></textarea>
+              </div>
+
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div class="flex items-center gap-2">
+                  <label class="inline-flex items-center gap-1.5 text-xs text-zinc-300 cursor-pointer select-none">
+                    <input id="pl-bubble-has-tail" type="checkbox" checked
+                      class="rounded bg-zinc-950 border-zinc-700 text-amber-500 focus:ring-amber-500" />
+                    <span>Show Tail</span>
+                  </label>
+                  <button id="pl-aim-tail-btn" type="button"
+                    class="rounded-lg bg-zinc-800 hover:bg-zinc-700 text-amber-300 border border-zinc-700 px-2.5 py-1 text-[11px] font-semibold transition">
+                    &#x1F3AF; Click Page to Aim Tail
+                  </button>
+                </div>
+
+                <button id="pl-delete-bubble-btn" type="button"
+                  class="rounded-lg bg-zinc-950 hover:bg-rose-950 text-rose-300 border border-zinc-800 px-2.5 py-1 text-xs font-semibold transition">
+                  Delete Bubble
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <!-- 3. 300 DPI Print PDF & CBZ Export Engine -->
+          <section class="bg-studio-900 border border-zinc-800 rounded-2xl p-4 sm:p-5 shadow-xl space-y-3.5">
+            <div>
+              <h4 class="text-sm font-bold text-white">3. 300 DPI PDF &amp; CBZ Issue Exporter</h4>
+              <p class="text-[11px] text-zinc-400 mt-0.5">
+                Composites all pages with Pillow at full 2480&times;3508 px (300 DPI) and packages print-ready <code class="text-amber-300">.pdf</code> and <code class="text-amber-300">.cbz</code> archives.
+              </p>
+            </div>
+
+            <div class="grid grid-cols-2 gap-2.5">
+              <div>
+                <label for="pl-export-issue-name" class="block text-[10px] uppercase tracking-wider font-bold text-zinc-400 mb-1">
+                  Archive Filename
+                </label>
+                <input id="pl-export-issue-name" type="text" value="issue_01" placeholder="issue_01"
+                  class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-500" />
+              </div>
+              <div>
+                <label for="pl-export-dpi" class="block text-[10px] uppercase tracking-wider font-bold text-zinc-400 mb-1">
+                  Print Resolution
+                </label>
+                <select id="pl-export-dpi"
+                  class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-100 focus:outline-none focus:border-amber-500">
+                  <option value="300" selected>300 DPI (Print / Etsy / KDP)</option>
+                  <option value="150">150 DPI (Web Preview)</option>
+                </select>
+              </div>
+            </div>
+
+            <button id="pl-export-issue-btn" type="button"
+              class="w-full rounded-xl bg-gradient-to-r from-emerald-500 to-amber-400 hover:from-emerald-400 hover:to-amber-300 disabled:opacity-45 disabled:pointer-events-none text-zinc-950 font-black py-2.5 px-4 text-xs sm:text-sm shadow-lg shadow-emerald-500/10 transition">
+              &#x1F680; Export 300 DPI PDF &amp; CBZ
+            </button>
+
+            <!-- Direct Download Links & Page PNG Gallery -->
+            <div id="pl-export-downloads" class="space-y-3"></div>
+          </section>
+
+        </aside>
+      </div>
+    </div>
+  </main>
+
+  <!-- =====================================================================
+       MODAL: NEW PROJECT
+       ===================================================================== -->
+  <div id="new-project-modal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-studio-900 border border-zinc-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl">
+      <div class="flex items-center justify-between mb-4">
+        <h3 class="text-base font-bold text-white">Create New Comic Project</h3>
+        <button type="button" id="close-new-project-modal" class="text-zinc-400 hover:text-white text-sm">&#x2715;</button>
+      </div>
+      <form id="new-project-form" class="space-y-4">
+        <div>
+          <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Comic Title *</label>
+          <input id="modal-project-title" type="text" required placeholder="e.g. Neon Ronin: Issue #1"
+            class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-amber-500" />
+        </div>
+        <div>
+          <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Story Synopsis / Premise</label>
+          <textarea id="modal-project-synopsis" rows="3" placeholder="High-level logline, tone, and setting..."
+            class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-amber-500"></textarea>
+        </div>
+        <div class="grid grid-cols-2 gap-4">
+          <div>
+            <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Starter Art Preset</label>
+            <select id="modal-project-preset"
+              class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500">
+              <option value="modern_graphic">Modern Graphic Novel</option>
+              <option value="seinen_manga">Seinen Manga Ink</option>
+              <option value="ligne_claire">Ligne Claire</option>
+              <option value="cyberpunk_noir">Cyberpunk Noir</option>
+              <option value="indie_watercolor">Watercolor Indie</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Initial Pages</label>
+            <input id="modal-project-pages" type="number" min="1" max="50" value="1"
+              class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500" />
+          </div>
+        </div>
+        <div class="flex items-center justify-end gap-2.5 pt-2">
+          <button type="button" id="cancel-new-project-btn"
+            class="rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-300 px-4 py-2 text-xs font-semibold transition">
+            Cancel
+          </button>
+          <button type="submit"
+            class="rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 px-5 py-2 text-xs font-semibold transition">
+            Create Project
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- =====================================================================
+       MODAL: EDIT CHARACTER / LOCATION
+       ===================================================================== -->
+  <div id="entity-edit-modal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-studio-900 border border-zinc-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl">
+      <div class="flex items-center justify-between mb-4">
+        <h3 id="entity-edit-title" class="text-base font-bold text-white">Edit Details</h3>
+        <button type="button" id="close-entity-edit-modal" class="text-zinc-400 hover:text-white text-sm">&#x2715;</button>
+      </div>
+      <form id="entity-edit-form" class="space-y-4">
+        <input type="hidden" id="edit-entity-type" />
+        <input type="hidden" id="edit-entity-id" />
+        <div>
+          <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Name *</label>
+          <input id="edit-entity-name" type="text" required
+            class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500" />
+        </div>
+        <div>
+          <label id="edit-field-1-label" class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Immutable Traits</label>
+          <textarea id="edit-field-1" rows="3"
+            class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500"></textarea>
+        </div>
+        <div id="edit-field-2-wrap">
+          <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Default Outfit &amp; Gear</label>
+          <textarea id="edit-field-2" rows="2"
+            class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-amber-500"></textarea>
+        </div>
+        <div>
+          <label class="block text-[11px] uppercase tracking-wider text-zinc-400 font-semibold mb-1">Optional Regeneration Notes (if regenerating next)</label>
+          <input id="edit-extra-notes" type="text" placeholder="e.g. Make jacket collar slightly higher, sharper ink shadows"
+            class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2 text-xs text-zinc-200 focus:outline-none focus:border-amber-500" />
+        </div>
+        <div class="flex items-center justify-end gap-2.5 pt-2">
+          <button type="button" id="cancel-entity-edit-btn"
+            class="rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-300 px-4 py-2 text-xs font-semibold transition">
+            Cancel
+          </button>
+          <button type="submit" id="save-entity-only-btn"
+            class="rounded-xl bg-zinc-700 hover:bg-zinc-600 text-white px-4 py-2 text-xs font-semibold transition">
+            Save Text
+          </button>
+          <button type="button" id="save-and-regen-entity-btn"
+            class="rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 px-4 py-2 text-xs font-semibold transition">
+            Save &amp; Regenerate Sheet
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- =====================================================================
+       LIGHTBOX MODAL (FULL-RES TURNAROUND / REFERENCE SHEET INSPECTOR)
+       ===================================================================== -->
+  <div id="lightbox-modal" class="hidden fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex flex-col items-center justify-center p-4">
+    <div class="max-w-6xl w-full flex items-center justify-between mb-3 px-2">
+      <div id="lightbox-caption" class="text-sm font-semibold text-zinc-200 truncate"></div>
+      <button id="close-lightbox-btn" type="button"
+        class="rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 px-3 py-1.5 text-xs font-semibold">
+        Close (Esc) &#x2715;
+      </button>
+    </div>
+    <img id="lightbox-img" src="" alt="Reference Sheet Preview"
+      class="max-h-[84vh] max-w-6xl w-auto object-contain rounded-xl border border-zinc-800 shadow-2xl bg-zinc-900" />
+  </div>
+
+  <!-- =====================================================================
+       TOAST NOTIFICATION STACK
+       ===================================================================== -->
+  <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none"></div>
+
+  <script src="/static/app.js"></script>
+  <script src="/static/step3_storyboard.js"></script>
+  <script src="/static/step4_panel_studio.js"></script>
+  <script src="/static/step5_inpaint_layers.js"></script>
+  <script src="/static/step6_page_layout.js"></script>
+</body>
+</html>
