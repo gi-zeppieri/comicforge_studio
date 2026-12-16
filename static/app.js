@@ -53,11 +53,19 @@ const state = {
   project: null,
   activeTab: "cast-world",
   busyKeys: new Set(),
-  charViewMode: {}
+  charViewMode: {},
+  backendOnline: true,
+  aiReady: true,
+  forceOffline: false,
+  offlineReason: "",
+  imageModel: "gemini-3.1-flash-image",
+  textModel: "gemini-4-carbon",
+  offlineBannerDismissed: false
 };
 
 const projectRenderListeners = [];
 const tabChangeListeners = [];
+const connectivityListeners = [];
 
 // ---------------------------------------------------------------------------
 // Utilities & API Client
@@ -93,12 +101,26 @@ async function apiFetch(url, options = {}) {
     fetchOpts.headers = { "Content-Type": "application/json", ...(fetchOpts.headers || {}) };
     fetchOpts.body = JSON.stringify(fetchOpts.body);
   }
-  const response = await fetch(url, fetchOpts);
+  let response;
+  try {
+    response = await fetch(url, fetchOpts);
+  } catch (netErr) {
+    if (!url.startsWith("/api/health")) {
+      state.backendOnline = false;
+      renderConnectivityUI();
+    }
+    throw netErr;
+  }
   if (!response.ok) {
     let detail = `HTTP ${response.status}`;
     try {
       const errJson = await response.json();
       detail = errJson.detail || JSON.stringify(errJson);
+      if (errJson && errJson.offline_mode) {
+        state.aiReady = false;
+        state.offlineReason = detail;
+        renderConnectivityUI();
+      }
     } catch (_) {
       detail = await response.text();
     }
@@ -149,6 +171,14 @@ window.ComicForge = {
   },
   onTabChange: (fn) => {
     if (typeof fn === "function") tabChangeListeners.push(fn);
+  },
+  isAiReady: () => Boolean(state.backendOnline && state.aiReady),
+  isBackendOnline: () => Boolean(state.backendOnline),
+  getOfflineReason: () => state.offlineReason || "Google Cloud AI is unreachable — working in Local-Only Mode.",
+  checkHealth: (forceRefresh = true) => checkHealth(forceRefresh),
+  toggleOfflineMode: (enableOffline) => toggleOfflineMode(enableOffline),
+  onConnectivityChange: (fn) => {
+    if (typeof fn === "function") connectivityListeners.push(fn);
   }
 };
 
@@ -156,21 +186,209 @@ window.ComicForge = {
 // Health & Project Lifecycle
 // ---------------------------------------------------------------------------
 
-async function checkHealth() {
+function ensureOfflineBannerElement() {
+  let banner = document.getElementById("local-offline-banner");
+  if (banner) return banner;
+
+  banner = document.createElement("div");
+  banner.id = "local-offline-banner";
+  banner.className = "hidden max-w-7xl mx-auto px-4 sm:px-6 pt-3";
+
+  const studioView = document.getElementById("studio-workspace");
+  const emptyView = document.getElementById("empty-workspace-view");
+  const anchor = studioView || emptyView;
+  if (anchor && anchor.parentNode) {
+    anchor.parentNode.insertBefore(banner, anchor);
+  } else {
+    document.body.prepend(banner);
+  }
+  return banner;
+}
+
+function notifyConnectivityListeners() {
+  const payload = {
+    backendOnline: state.backendOnline,
+    aiReady: state.aiReady,
+    forceOffline: state.forceOffline,
+    offlineReason: state.offlineReason
+  };
+  connectivityListeners.forEach((fn) => {
+    try {
+      fn(payload);
+    } catch (err) {
+      console.error("Connectivity listener error:", err);
+    }
+  });
+}
+
+function renderConnectivityUI() {
   const badge = document.getElementById("health-badge");
-  try {
-    const data = await apiFetch("/api/health");
-    if (data.gemini_configured) {
-      badge.textContent = `API Ready • ${data.image_model}`;
-      badge.title = `Image: ${data.image_model} | Director: ${data.text_model}`;
-      badge.className = "text-xs px-3 py-1.5 rounded-full bg-emerald-950/90 text-emerald-300 border border-emerald-800/80 whitespace-nowrap";
+  const banner = ensureOfflineBannerElement();
+
+  if (badge) {
+    badge.style.cursor = "pointer";
+    if (!state.backendOnline) {
+      badge.textContent = "Backend Stopped • Click to Retry";
+      badge.title = "Local FastAPI server is not responding. Start ./start_studio.sh and click to retry.";
+      badge.className =
+        "text-xs px-3 py-1.5 rounded-full bg-rose-950 text-rose-300 border border-rose-800 whitespace-nowrap select-none";
+    } else if (state.aiReady) {
+      badge.textContent = `API Ready • ${state.imageModel}`;
+      badge.title = `Connected to Google Cloud AI (${state.imageModel} | ${state.textModel}). Click to switch to Local-Only (Offline) Mode.`;
+      badge.className =
+        "text-xs px-3 py-1.5 rounded-full bg-emerald-950/90 hover:bg-emerald-900/90 text-emerald-300 border border-emerald-800/80 whitespace-nowrap transition select-none";
     } else {
-      badge.textContent = "API Ready • Set GEMINI_API_KEY";
-      badge.className = "text-xs px-3 py-1.5 rounded-full bg-amber-950/90 text-amber-300 border border-amber-800/80 whitespace-nowrap";
+      badge.textContent = state.forceOffline ? "Local Mode (Offline Toggle)" : "Local Mode • No Cloud AI";
+      badge.title = `${state.offlineReason || "Google Cloud AI unreachable."} Click to re-check connection or exit Offline Mode.`;
+      badge.className =
+        "text-xs px-3 py-1.5 rounded-full bg-amber-950/95 hover:bg-amber-900/90 text-amber-300 border border-amber-700/90 whitespace-nowrap transition select-none";
+    }
+  }
+
+  if (banner) {
+    if (!state.backendOnline) {
+      banner.classList.remove("hidden");
+      banner.innerHTML = `
+        <div class="rounded-2xl bg-rose-950/80 border border-rose-700/80 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-100 shadow-lg">
+          <div class="flex items-center gap-2.5">
+            <span class="text-base">&#x26A0;</span>
+            <div>
+              <strong class="font-bold text-rose-200">Local FastAPI Backend Unreachable.</strong>
+              <span class="text-rose-200/90 ml-1">Make sure <code class="px-1.5 py-0.5 rounded bg-black/40 font-mono">./start_studio.sh</code> is running locally, then retry.</span>
+            </div>
+          </div>
+          <button type="button" onclick="window.ComicForge.checkHealth(true)"
+            class="rounded-lg bg-rose-500 hover:bg-rose-400 text-zinc-950 font-bold px-3 py-1.5 text-xs transition">
+            Retry Local Backend
+          </button>
+        </div>
+      `;
+    } else if (!state.aiReady && !state.offlineBannerDismissed) {
+      const reasonText = escapeHtml(
+        state.offlineReason || "Google Cloud Vertex AI / Gemini is currently unreachable."
+      );
+      const actionBtnHtml = state.forceOffline
+        ? `<button type="button" onclick="window.ComicForge.toggleOfflineMode(false)"
+             class="rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold px-3 py-1.5 text-xs transition">
+             Reconnect Cloud AI
+           </button>`
+        : `<button type="button" onclick="window.ComicForge.checkHealth(true)"
+             class="rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold px-3 py-1.5 text-xs transition">
+             &#x21BB; Retry Cloud Connection
+           </button>`;
+
+      banner.classList.remove("hidden");
+      banner.innerHTML = `
+        <div class="rounded-2xl bg-amber-950/75 border border-amber-600/70 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100 shadow-lg">
+          <div class="space-y-0.5 max-w-4xl">
+            <div class="font-bold text-amber-300 flex items-center gap-2">
+              <span>&#x1F4BB; Working Locally (Offline Mode) — You can open &amp; edit saved projects locally</span>
+            </div>
+            <p class="text-amber-100/90 leading-relaxed">
+              ${reasonText}
+              <strong>Available offline:</strong> opening/creating projects, uploading PNGs, manual script &amp; storyboard editing, panel selection/approval, cached <code class="text-amber-300">rembg</code> cutouts, Page Layout &amp; Speech Bubbles, and <strong>300 DPI PDF/CBZ export</strong>. AI generation buttons are paused until Google Cloud reconnects.
+            </p>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            ${actionBtnHtml}
+            <button type="button" id="dismiss-offline-banner-btn"
+              title="Hide banner (status remains visible in top-right badge)"
+              class="rounded-lg bg-zinc-900/90 hover:bg-zinc-800 text-zinc-300 border border-zinc-700 px-2.5 py-1.5 text-xs transition">
+              Hide
+            </button>
+          </div>
+        </div>
+      `;
+      document.getElementById("dismiss-offline-banner-btn")?.addEventListener("click", () => {
+        state.offlineBannerDismissed = true;
+        banner.classList.add("hidden");
+      });
+    } else {
+      banner.classList.add("hidden");
+    }
+  }
+
+  // Auto-uncheck auto-generate checkboxes when offline so creating characters/locations offline never errors
+  const charAuto = document.getElementById("char-autogen-checkbox");
+  if (charAuto && !state.aiReady) {
+    charAuto.checked = false;
+  }
+  const locAuto = document.getElementById("loc-autogen-checkbox");
+  if (locAuto && !state.aiReady) {
+    locAuto.checked = false;
+  }
+
+  // Re-render active project controls so AI buttons reflect live online/offline availability
+  if (state.project) {
+    renderStyleAnchorSection();
+    renderCharacterGrid();
+    renderLocationGrid();
+  }
+  notifyConnectivityListeners();
+}
+
+async function toggleOfflineMode(enableOffline) {
+  try {
+    const data = await apiFetch("/api/system/offline-mode", {
+      method: "POST",
+      body: { offline: Boolean(enableOffline) }
+    });
+    const prevAiReady = state.aiReady;
+    state.backendOnline = true;
+    state.aiReady = Boolean(data.ai_ready ?? data.gemini_configured);
+    state.forceOffline = Boolean(data.force_offline);
+    state.offlineReason = data.offline_reason || "";
+    state.imageModel = data.image_model || state.imageModel;
+    state.textModel = data.text_model || state.textModel;
+    if (!state.aiReady) state.offlineBannerDismissed = false;
+    renderConnectivityUI();
+
+    if (state.forceOffline) {
+      showToast("Switched to Local-Only (Offline) Mode. You can safely edit & export saved projects locally.", "info");
+    } else if (state.aiReady && !prevAiReady) {
+      showToast("Reconnected to Google Cloud AI! AI generation unlocked.", "success");
+    } else if (!state.aiReady) {
+      showToast(state.offlineReason || "Still offline — continuing in Local Mode.", "info");
+    }
+  } catch (err) {
+    showToast(`Could not toggle offline mode: ${err.message}`, "error");
+  }
+}
+
+async function checkHealth(forceRefresh = false) {
+  const prevBackend = state.backendOnline;
+  const prevAiReady = state.aiReady;
+  try {
+    const url = forceRefresh ? "/api/health?refresh=true" : "/api/health";
+    const data = await apiFetch(url);
+    state.backendOnline = true;
+    state.aiReady = Boolean(data.ai_ready !== undefined ? data.ai_ready : data.gemini_configured);
+    state.forceOffline = Boolean(data.force_offline);
+    state.offlineReason = data.offline_reason || "";
+    state.imageModel = data.image_model || state.imageModel;
+    state.textModel = data.text_model || state.textModel;
+
+    if (prevAiReady && !state.aiReady) {
+      state.offlineBannerDismissed = false;
+    }
+    renderConnectivityUI();
+
+    // If backend just recovered from being stopped, automatically reload the user's saved projects!
+    if (!prevBackend && state.backendOnline && !state.project) {
+      await refreshProjectList();
+    } else if (forceRefresh) {
+      if (state.aiReady) {
+        showToast(`Connected to Google Cloud AI (${state.imageModel}).`, "success");
+      } else {
+        state.offlineBannerDismissed = false;
+        renderConnectivityUI();
+        showToast("Working locally — Google Cloud AI is unreachable.", "info");
+      }
     }
   } catch (_) {
-    badge.textContent = "Backend Offline";
-    badge.className = "text-xs px-3 py-1.5 rounded-full bg-rose-950 text-rose-300 border border-rose-800 whitespace-nowrap";
+    state.backendOnline = false;
+    state.aiReady = false;
+    renderConnectivityUI();
   }
 }
 
@@ -400,8 +618,14 @@ function renderStyleAnchorSection() {
   }
 
   const genBtn = document.getElementById("generate-style-ref-btn");
-  genBtn.disabled = isLocked || isGenerating;
-  genBtn.innerHTML = isGenerating ? "Generating..." : "&#x2728; Generate Sample";
+  const aiOffline = !state.aiReady;
+  genBtn.disabled = isLocked || isGenerating || aiOffline;
+  genBtn.title = aiOffline ? "Unavailable in Local-Only (Offline) Mode — upload a PNG reference locally or reconnect to Google Cloud" : "";
+  genBtn.innerHTML = isGenerating
+    ? "Generating..."
+    : aiOffline
+    ? "&#x1F4BB; Generate Sample (Offline)"
+    : "&#x2728; Generate Sample";
 
   const refs = sa.reference_image_paths || [];
   document.getElementById("style-ref-count").textContent = `${refs.length} ref${refs.length === 1 ? "" : "s"}`;
@@ -602,15 +826,17 @@ function renderCharacterGrid() {
               viewMode === "turnaround"
                 ? `<button type="button"
                      onclick="window.generateCharacterTurnaround('${escapeHtml(char.id)}')"
-                     ${char.is_locked || isBusy ? "disabled" : ""}
+                     ${char.is_locked || isBusy || !state.aiReady ? "disabled" : ""}
+                     title="${!state.aiReady ? "Requires Google Cloud connection (Upload PNG works offline)" : ""}"
                      class="rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:pointer-events-none text-zinc-950 font-semibold px-3.5 py-1.5 text-xs transition">
-                     ${char.turnaround_image_path ? "&#x21BB; Regenerate Turnaround" : "&#x2728; Generate 4-View Sheet"}
+                     ${!state.aiReady ? "&#x1F4BB; AI Offline" : char.turnaround_image_path ? "&#x21BB; Regenerate Turnaround" : "&#x2728; Generate 4-View Sheet"}
                    </button>`
                 : `<button type="button"
                      onclick="window.generateCharacterExpressions('${escapeHtml(char.id)}')"
-                     ${char.is_locked || isBusy ? "disabled" : ""}
+                     ${char.is_locked || isBusy || !state.aiReady ? "disabled" : ""}
+                     title="${!state.aiReady ? "Requires Google Cloud connection" : ""}"
                      class="rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:pointer-events-none text-zinc-950 font-semibold px-3.5 py-1.5 text-xs transition">
-                     ${char.expression_sheet_path ? "&#x21BB; Regenerate Expressions" : "&#x2728; Generate Expressions"}
+                     ${!state.aiReady ? "&#x1F4BB; AI Offline" : char.expression_sheet_path ? "&#x21BB; Regenerate Expressions" : "&#x2728; Generate Expressions"}
                    </button>`
             }
 
@@ -879,9 +1105,10 @@ function renderLocationGrid() {
           <div class="flex items-center gap-1.5">
             <button type="button"
               onclick="window.generateLocationReference('${escapeHtml(loc.id)}')"
-              ${loc.is_locked || isBusy ? "disabled" : ""}
+              ${loc.is_locked || isBusy || !state.aiReady ? "disabled" : ""}
+              title="${!state.aiReady ? "Requires Google Cloud connection (Upload works offline)" : ""}"
               class="rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:pointer-events-none text-zinc-950 font-semibold px-3 py-1.5 text-xs transition">
-              ${loc.reference_image_path ? "&#x21BB; Regenerate" : "&#x2728; Generate"}
+              ${!state.aiReady ? "&#x1F4BB; Offline" : loc.reference_image_path ? "&#x21BB; Regenerate" : "&#x2728; Generate"}
             </button>
             <button type="button"
               onclick="window.openEditModal('location', '${escapeHtml(loc.id)}')"
@@ -1086,7 +1313,11 @@ async function saveEditedEntity(andRegenerate = false) {
       closeEditModal();
       showToast(`Saved ${updated.name}.`, "success");
       if (andRegenerate) {
-        await generateCharacterTurnaround(id, extraNotes);
+        if (!state.aiReady) {
+          showToast("Saved locally! AI regeneration is paused while in Local-Only (Offline) Mode.", "info");
+        } else {
+          await generateCharacterTurnaround(id, extraNotes);
+        }
       }
     } else {
       const updated = await apiFetch(
@@ -1102,7 +1333,11 @@ async function saveEditedEntity(andRegenerate = false) {
       closeEditModal();
       showToast(`Saved ${updated.name}.`, "success");
       if (andRegenerate) {
-        await generateLocationReference(id, extraNotes);
+        if (!state.aiReady) {
+          showToast("Saved locally! AI regeneration is paused while in Local-Only (Offline) Mode.", "info");
+        } else {
+          await generateLocationReference(id, extraNotes);
+        }
       }
     }
   } catch (err) {
@@ -1317,7 +1552,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       renderActiveProject();
       showToast(`Added ${created.name} to cast.`, "success");
 
-      if (autoGen) {
+      if (autoGen && state.aiReady) {
         generateCharacterTurnaround(created.id);
       }
     } catch (err) {
@@ -1356,7 +1591,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       renderActiveProject();
       showToast(`Added location "${created.name}".`, "success");
 
-      if (autoGen) {
+      if (autoGen && state.aiReady) {
         generateLocationReference(created.id);
       }
     } catch (err) {
@@ -1386,6 +1621,29 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  await checkHealth();
-  await refreshProjectList();
+  document.getElementById("health-badge")?.addEventListener("click", () => {
+    if (!state.backendOnline) {
+      checkHealth(true);
+    } else if (state.aiReady) {
+      if (confirm("Switch to Local-Only (Offline) Mode?\n\nYou can edit saved projects, scripts, layouts, speech bubbles, and export 300 DPI PDF/CBZ without calling Google Cloud AI.")) {
+        toggleOfflineMode(true);
+      }
+    } else if (state.forceOffline) {
+      toggleOfflineMode(false);
+    } else {
+      checkHealth(true);
+    }
+  });
+
+  window.addEventListener("online", () => checkHealth(true));
+  window.addEventListener("offline", () => checkHealth(true));
+  setInterval(() => checkHealth(false), 15000);
+
+  // Load saved projects independently of Google Cloud status so offline startup always opens your workspace!
+  try {
+    await refreshProjectList();
+  } catch (err) {
+    console.error("Initial project list load failed:", err);
+  }
+  await checkHealth(true);
 });

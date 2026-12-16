@@ -18,6 +18,8 @@ import json
 import logging
 import os
 import re
+import socket
+import time
 from pathlib import Path
 from typing import Any
 
@@ -242,6 +244,10 @@ class AIEngineConfigError(AIEngineError):
     """Raised when GEMINI_API_KEY is missing or invalid."""
 
 
+class AIEngineOfflineError(AIEngineError):
+    """Raised when Google Cloud / Gemini endpoints cannot be reached due to no internet or offline mode."""
+
+
 class AIEngineGenerationError(AIEngineError):
     """Raised when the model response contains no expected output payload."""
 
@@ -278,6 +284,13 @@ class AIEngine:
         self.max_retries = max(1, max_retries)
         self._client: genai.Client | None = None
         self._client_key_used: str | None = None
+        self._cloud_reachable_cache: tuple[float, bool, str] | None = None
+        self._force_offline: bool = (os.getenv("COMICFORGE_OFFLINE_MODE") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
 
     @property
     def use_vertexai(self) -> bool:
@@ -313,6 +326,89 @@ class AIEngine:
         if self.use_vertexai:
             return bool(self.gcp_project or self.api_key)
         return self.api_key is not None
+
+    @property
+    def force_offline(self) -> bool:
+        """Return True if manual local-only / offline mode is toggled on."""
+        return self._force_offline
+
+    def set_force_offline(self, enabled: bool) -> None:
+        """Toggle manual offline/local-only mode and invalidate cached probe state."""
+        self._force_offline = bool(enabled)
+        self._cloud_reachable_cache = None
+
+    def _probe_cloud_sync(self, timeout_sec: float = 1.35) -> tuple[bool, str]:
+        """Fast TCP probe to Google Cloud Vertex AI / Gemini endpoint + local ADC file check."""
+        if self._force_offline:
+            return False, "Manual Local-Only (Offline) Mode is enabled."
+
+        if not self.is_configured:
+            if self.use_vertexai:
+                return False, "Vertex AI project (GOOGLE_CLOUD_PROJECT) is not configured."
+            return False, "GEMINI_API_KEY is not configured."
+
+        # Check explicit service account JSON or ADC file presence when using Vertex AI without API key
+        if self.use_vertexai and not self.api_key:
+            creds_file = (os.getenv("GOOGLE_APPLICATION_CREDENTIALS") or "").strip()
+            if creds_file:
+                sa_path = Path(creds_file).expanduser()
+                if not sa_path.is_file():
+                    return False, f"Credentials file not found: {sa_path}"
+            else:
+                # Check standard gcloud ADC paths on Linux/WSL/macOS and Windows
+                appdata = os.getenv("APPDATA")
+                win_adc = Path(appdata) / "gcloud" / "application_default_credentials.json" if appdata else None
+                unix_adc = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
+                gcloud_cfg = os.getenv("CLOUDSDK_CONFIG")
+                custom_adc = Path(gcloud_cfg) / "application_default_credentials.json" if gcloud_cfg else None
+                candidates = [p for p in (custom_adc, unix_adc, win_adc) if p is not None]
+                # Note: GCE/Cloud Run metadata server can also supply ADC; only warn if no local ADC and metadata unreachable
+                has_local_adc = any(p.is_file() for p in candidates)
+                if not has_local_adc:
+                    # Quick check if GCE metadata server is reachable (0.2s) before flagging missing ADC
+                    try:
+                        with socket.create_connection(("169.254.169.254", 80), timeout=0.2):
+                            has_local_adc = True
+                    except OSError:
+                        return (
+                            False,
+                            "Google Cloud ADC credentials not found. Run 'gcloud auth application-default login' when online.",
+                        )
+
+        host = (
+            "aiplatform.googleapis.com"
+            if self.use_vertexai
+            else "generativelanguage.googleapis.com"
+        )
+        try:
+            with socket.create_connection((host, 443), timeout=timeout_sec):
+                return True, "Connected to Google Cloud AI."
+        except OSError as exc:
+            return False, f"No connection to Google Cloud ({host} unreachable: {exc.strerror or exc})."
+
+    async def check_cloud_connectivity(self, force_refresh: bool = False, ttl_sec: float = 8.0) -> dict[str, Any]:
+        """Non-blocking cached check returning backend + Google Cloud AI online/offline status."""
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and self._cloud_reachable_cache is not None
+            and (now - self._cloud_reachable_cache[0]) < ttl_sec
+        ):
+            _, reachable, reason = self._cloud_reachable_cache
+        else:
+            reachable, reason = await asyncio.to_thread(self._probe_cloud_sync)
+            self._cloud_reachable_cache = (now, reachable, reason)
+
+        ai_ready = bool(self.is_configured and reachable and not self._force_offline)
+        return {
+            "ai_ready": ai_ready,
+            "cloud_reachable": reachable,
+            "force_offline": self._force_offline,
+            "auth_mode": "vertex_ai" if self.use_vertexai else "api_key",
+            "gcp_project": self.gcp_project,
+            "gcp_location": self.gcp_location if self.use_vertexai else None,
+            "reason": "" if ai_ready else reason,
+        }
 
     def _get_client(self) -> genai.Client:
         """Lazily instantiate (or refresh if env changed) the google-genai Client (AI Studio or Vertex AI)."""
@@ -868,6 +964,15 @@ class AIEngine:
         allow_tier_fallback: bool = False,
     ) -> types.GenerateContentResponse:
         """Execute client.aio.models.generate_content with exponential backoff and tier fallback."""
+        if self._force_offline:
+            raise AIEngineOfflineError(
+                "Local-Only (Offline) Mode is active. Disable Offline Mode or reconnect to Google Cloud to run AI generation."
+            )
+        status_info = await self.check_cloud_connectivity(force_refresh=False, ttl_sec=5.0)
+        if not status_info["cloud_reachable"]:
+            raise AIEngineOfflineError(
+                f"Working locally (offline) — {status_info['reason']} Saved projects, layouts, bubbles, and PDF/CBZ exports remain available."
+            )
         client = self._get_client()
         active_model = model
         last_exc: Exception | None = None
@@ -916,6 +1021,25 @@ class AIEngine:
                 await asyncio.sleep(delay)
             except Exception as exc:
                 last_exc = exc
+                err_text = f"{type(exc).__name__}: {exc}".lower()
+                network_markers = (
+                    "connecterror",
+                    "connection refused",
+                    "name or service not known",
+                    "temporary failure in name resolution",
+                    "getaddrinfo failed",
+                    "network is unreachable",
+                    "nodename nor servname",
+                    "timed out",
+                    "connecttimeout",
+                    "transporterror",
+                    "unable to find the server",
+                )
+                if any(m in err_text for m in network_markers):
+                    self._cloud_reachable_cache = (time.monotonic(), False, "Google Cloud connection lost.")
+                    raise AIEngineOfflineError(
+                        "Google Cloud is unreachable (offline). You can continue editing and exporting your project locally."
+                    ) from exc
                 if attempt == self.max_retries:
                     raise AIEngineError(f"Unexpected error calling Gemini model '{active_model}': {exc}") from exc
                 await asyncio.sleep(1.0 * attempt)

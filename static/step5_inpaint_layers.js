@@ -479,6 +479,29 @@
       : `<p class="text-xs text-zinc-500">No locked character turnaround sheets tagged on this panel (StyleAnchor &amp; Location refs still apply).</p>`;
 
     renderCutoutTray(panel);
+    syncInpaintModalOfflineState();
+  }
+
+  function syncInpaintModalOfflineState() {
+    const aiOffline = Boolean(cf()?.isAiReady && !cf().isAiReady());
+    const genBtn = document.getElementById("inp-generate-btn");
+    const aiBgCheckbox = document.getElementById("inp-cutout-ai-bg");
+
+    if (genBtn && !modalState.isBusy) {
+      genBtn.disabled = aiOffline;
+      genBtn.title = aiOffline ? "AI Inpainting requires Google Cloud connection" : "";
+      genBtn.innerHTML = aiOffline
+        ? "&#x1F4BB; AI Inpaint Unavailable Offline"
+        : "&#x2728; Generate Inpaint";
+    }
+    if (aiBgCheckbox) {
+      if (aiOffline) {
+        aiBgCheckbox.checked = false;
+        aiBgCheckbox.disabled = true;
+      } else if (!modalState.isBusy) {
+        aiBgCheckbox.disabled = false;
+      }
+    }
   }
 
   function renderCutoutTray(panel) {
@@ -531,10 +554,11 @@
     if (title) document.getElementById("inp-busy-title").textContent = title;
     if (subtitle) document.getElementById("inp-busy-sub").textContent = subtitle;
 
-    document.getElementById("inp-generate-btn").disabled = busy;
+    document.getElementById("inp-generate-btn").disabled = busy || Boolean(cf()?.isAiReady && !cf().isAiReady());
     document.getElementById("inp-cutout-btn").disabled = busy;
     document.getElementById("inp-close-btn").disabled = busy;
     updateMaskToolbarState();
+    if (!busy) syncInpaintModalOfflineState();
   }
 
   async function handleGenerateInpaint() {
@@ -779,6 +803,9 @@
 
     cf().openInpaintModal = openInpaintModal;
     ensureModalMounted();
+    if (cf().onConnectivityChange) {
+      cf().onConnectivityChange(() => syncInpaintModalOfflineState());
+    }
     decorateCandidateCards();
 
     const psContainer = document.getElementById("ps-cards-container");

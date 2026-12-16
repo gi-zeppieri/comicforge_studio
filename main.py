@@ -29,7 +29,7 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field
 import uvicorn
 
-from ai_engine import AIEngine, AIEngineConfigError, AIEngineError
+from ai_engine import AIEngine, AIEngineConfigError, AIEngineError, AIEngineOfflineError
 from exporter import ComicExporter
 from models import (
     Character,
@@ -107,6 +107,12 @@ class LockToggleRequest(BaseModel):
     """Explicit lock state payload."""
 
     is_locked: bool
+
+
+class OfflineModeToggleRequest(BaseModel):
+    """Explicit offline / local-only mode toggle payload."""
+
+    offline: bool
 
 
 class GenerateSheetRequest(BaseModel):
@@ -340,6 +346,14 @@ async def _handle_invalid_path(_request: Request, exc: InvalidPathError) -> JSON
     return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"detail": str(exc)})
 
 
+@app.exception_handler(AIEngineOfflineError)
+async def _handle_ai_offline_error(_request: Request, exc: AIEngineOfflineError) -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"detail": str(exc), "offline_mode": True},
+    )
+
+
 @app.exception_handler(AIEngineConfigError)
 async def _handle_ai_config_error(_request: Request, exc: AIEngineConfigError) -> JSONResponse:
     return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"detail": str(exc)})
@@ -357,17 +371,41 @@ async def _handle_ai_error(_request: Request, exc: AIEngineError) -> JSONRespons
 
 
 @app.get("/api/health", tags=["system"])
-async def health_check(ai_engine: AIEngineDep) -> dict[str, object]:
-    """Return service readiness and Gemini model configuration status."""
+async def health_check(
+    ai_engine: AIEngineDep,
+    refresh: bool = Query(default=False, description="Force an immediate Google Cloud connectivity probe."),
+) -> dict[str, object]:
+    """Return local backend readiness and live Google Cloud / Gemini connectivity status."""
+    cloud = await ai_engine.check_cloud_connectivity(force_refresh=refresh)
+    ai_ready = bool(cloud["ai_ready"])
+    mode = "online" if ai_ready else "local_offline"
     return {
         "status": "ok",
+        "backend_online": True,
+        "mode": mode,
         "app": "ComicForge Studio",
         "version": "1.0.0",
         "gemini_configured": ai_engine.is_configured,
+        "ai_ready": ai_ready,
+        "cloud_reachable": cloud["cloud_reachable"],
+        "force_offline": cloud["force_offline"],
+        "auth_mode": cloud["auth_mode"],
+        "gcp_project": cloud["gcp_project"],
+        "offline_reason": cloud["reason"],
         "image_model": ai_engine.image_model,
         "text_model": ai_engine.text_model,
         "workspace_dir": str(WORKSPACE_DIR),
     }
+
+
+@app.post("/api/system/offline-mode", tags=["system"])
+async def set_offline_mode(
+    payload: OfflineModeToggleRequest,
+    ai_engine: AIEngineDep,
+) -> dict[str, object]:
+    """Manually toggle Local-Only (Offline) Mode on or off."""
+    ai_engine.set_force_offline(payload.offline)
+    return await health_check(ai_engine=ai_engine, refresh=True)
 
 
 @app.post(

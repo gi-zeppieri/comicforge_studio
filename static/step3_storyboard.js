@@ -271,6 +271,10 @@
   async function handleGenerateStoryboardPlan() {
     const project = cf().getProject();
     if (!project || sbState.isParsing) return;
+    if (cf().isAiReady && !cf().isAiReady()) {
+      cf().showToast("Local-Only (Offline) Mode: AI script parsing requires Google Cloud. You can still write/save scripts and add or edit storyboard pages & panels manually!", "info");
+      return;
+    }
 
     await flushAllPendingPanelSaves();
 
@@ -328,15 +332,30 @@
     }
   }
 
+  function syncStoryboardOfflineButton() {
+    const btn = document.getElementById("generate-storyboard-btn");
+    if (!btn || sbState.isParsing) return;
+    const aiOffline = Boolean(cf().isAiReady && !cf().isAiReady());
+    btn.disabled = aiOffline;
+    btn.title = aiOffline
+      ? "Requires Google Cloud connection — manual page/panel creation, script saving, and bubble editing remain active offline"
+      : "";
+    btn.innerHTML = aiOffline
+      ? `<span>&#x1F4BB; AI Storyboard Parse (Offline — Use + Page / + Panel Manually)</span>`
+      : `<span>&#x2728; Generate Storyboard Plan</span>`;
+  }
+
   function toggleParsingUI(isLoading) {
     const btn = document.getElementById("generate-storyboard-btn");
     const banner = document.getElementById("storyboard-loading-banner");
     if (banner) banner.classList.toggle("hidden", !isLoading);
     if (btn) {
-      btn.disabled = isLoading;
-      btn.innerHTML = isLoading
-        ? `<span class="w-4 h-4 border-2 border-zinc-950 border-t-transparent rounded-full animate-spin"></span><span>Parsing with Gemini 4 Carbon...</span>`
-        : `<span>&#x2728; Generate Storyboard Plan</span>`;
+      if (isLoading) {
+        btn.disabled = true;
+        btn.innerHTML = `<span class="w-4 h-4 border-2 border-zinc-950 border-t-transparent rounded-full animate-spin"></span><span>Parsing with Gemini 4 Carbon...</span>`;
+      } else {
+        syncStoryboardOfflineButton();
+      }
     }
   }
 
@@ -1121,6 +1140,7 @@
     hydrateScriptEditorIfNeeded(project, false);
     renderCastWorldQuickChips(project);
     renderStoryboardRightPane(project);
+    syncStoryboardOfflineButton();
   }
 
   document.addEventListener("DOMContentLoaded", () => {
@@ -1129,10 +1149,13 @@
       return;
     }
 
-    // Subscribe to project changes and tab switches
+    // Subscribe to project changes, connectivity changes, and tab switches
     cf().onProjectRender((project) => {
       renderFullStoryboardTab(project);
     });
+    if (cf().onConnectivityChange) {
+      cf().onConnectivityChange(() => syncStoryboardOfflineButton());
+    }
 
     cf().onTabChange((nextTab, prevTab) => {
       if (prevTab === "script-storyboard") {

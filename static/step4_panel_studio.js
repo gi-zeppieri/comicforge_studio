@@ -338,18 +338,26 @@
       (p) => Boolean(p.approved_image_path) || (p.candidates || []).length > 0
     );
 
+    const aiOffline = Boolean(cf().isAiReady && !cf().isAiReady());
+
     const batchRenderBtn = document.getElementById("ps-batch-render-btn");
     if (batchRenderBtn) {
-      batchRenderBtn.disabled = psState.batchRunning || unrenderedVisible.length === 0;
+      batchRenderBtn.disabled = aiOffline || psState.batchRunning || unrenderedVisible.length === 0;
+      batchRenderBtn.title = aiOffline ? "Requires Google Cloud connection" : "";
       batchRenderBtn.innerHTML = psState.batchRunning
         ? `<span class="inline-block w-3.5 h-3.5 border-2 border-zinc-950 border-t-transparent rounded-full animate-spin mr-1.5 align-middle"></span>Batch Working...`
+        : aiOffline
+        ? `&#x1F4BB; Batch Render (Offline)`
         : `&#x2728; Render Unrendered (${unrenderedVisible.length})`;
     }
 
     const batchQaBtn = document.getElementById("ps-batch-qa-btn");
     if (batchQaBtn) {
-      batchQaBtn.disabled = psState.batchRunning || inspectableVisible.length === 0;
-      batchQaBtn.innerHTML = `&#x1F50D; Run QA on Visible (${inspectableVisible.length})`;
+      batchQaBtn.disabled = aiOffline || psState.batchRunning || inspectableVisible.length === 0;
+      batchQaBtn.title = aiOffline ? "Requires Google Cloud connection" : "";
+      batchQaBtn.innerHTML = aiOffline
+        ? `&#x1F4BB; Batch QA (Offline)`
+        : `&#x1F50D; Run QA on Visible (${inspectableVisible.length})`;
     }
 
     // Page Filter Pills
@@ -492,6 +500,7 @@
     const isCheckingQa = psState.busyQaPanels.has(panel.id);
     const isAutoFixing = psState.busyFixPanels.has(panel.id);
     const isAnyBusy = isGenerating || isCheckingQa || isAutoFixing;
+    const aiOffline = Boolean(cf().isAiReady && !cf().isAiReady());
 
     const candidates = panel.candidates || [];
     const activeCandPath = getActiveCandidatePath(panel);
@@ -785,11 +794,14 @@
                 <button type="button"
                   data-ps-action="generate-panel"
                   data-panel="${esc(panel.id)}"
-                  ${isAnyBusy ? "disabled" : ""}
+                  ${isAnyBusy || aiOffline ? "disabled" : ""}
+                  title="${aiOffline ? "Requires Google Cloud connection — approving existing takes & editing prompts remain available offline" : ""}"
                   class="flex-1 sm:flex-none rounded-xl bg-gradient-to-r from-amber-500 to-amber-400 hover:from-amber-400 hover:to-amber-300 disabled:opacity-50 disabled:pointer-events-none text-zinc-950 font-bold px-5 py-2 text-xs transition shadow-md shadow-amber-500/10">
                   ${
                     isGenerating
                       ? `Rendering ${numVars} Variation${numVars === 1 ? "" : "s"}...`
+                      : aiOffline
+                      ? `&#x1F4BB; AI Render Offline`
                       : candidates.length > 0
                       ? `&#x21BB; Render ${numVars} More Variation${numVars === 1 ? "" : "s"}`
                       : `&#x2728; Generate ${numVars} Variation${numVars === 1 ? "" : "s"}`
@@ -1311,6 +1323,10 @@
   async function handleRunVisualQa(panelId, candidatePath = "", silentToast = false) {
     const project = cf().getProject();
     if (!project || psState.busyQaPanels.has(panelId)) return;
+    if (cf().isAiReady && !cf().isAiReady()) {
+      cf().showToast("Local-Only (Offline) Mode: Visual QA requires Google Cloud. You can still inspect and Approve takes locally.", "info");
+      return;
+    }
 
     const panel = (project.panels || []).find((p) => p.id === panelId);
     if (!panel) return;
@@ -1413,6 +1429,10 @@
   async function handleAutoFixCandidate(panelId, candidatePath) {
     const project = cf().getProject();
     if (!project || psState.busyFixPanels.has(panelId)) return;
+    if (cf().isAiReady && !cf().isAiReady()) {
+      cf().showToast("Local-Only (Offline) Mode: AI Auto-Fix requires Google Cloud connection.", "info");
+      return;
+    }
 
     const panel = (project.panels || []).find((p) => p.id === panelId);
     if (!panel) return;
@@ -1551,6 +1571,12 @@
     cf().onProjectRender((project) => {
       renderPanelStudioTab(project);
     });
+    if (cf().onConnectivityChange) {
+      cf().onConnectivityChange(() => {
+        const project = cf().getProject();
+        if (project) renderPanelStudioTab(project);
+      });
+    }
 
     cf().onTabChange((nextTab) => {
       if (nextTab === "panel-studio") {

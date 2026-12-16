@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="amberGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+  </defs>
+  <!-- Full-bleed dark rounded comic badge -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#09090b" stroke="#f59e0b" stroke-width="4"/>
+  <!-- Bold solid amber comic speech bubble + forge bolt silhouette -->
+  <path d="M14 16 C14 12, 50 12, 50 16 L50 38 C50 42, 36 42, 32 42 L20 53 L22 42 C16 42, 14 40, 14 38 Z"
+        fill="url(#amberGrad)"/>
+  <!-- High-contrast dark ink monogram / nib mark inside -->
+  <path d="M29 19 L23 31 H31 L28 38 L39 26 H31 L34 19 Z" fill="#09090b"/>
+</svg>
