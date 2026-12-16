@@ -135,6 +135,7 @@ async function apiFetch(url, options = {}) {
 
 function setProject(updatedProject, options = { renderAll: true }) {
   state.project = updatedProject;
+  window.currentProject = updatedProject || null;
   if (updatedProject && updatedProject.id) {
     localStorage.setItem("comicforge_active_project_id", updatedProject.id);
   }
@@ -159,6 +160,7 @@ window.ComicForge = {
   getProject: () => state.project,
   getActiveTab: () => state.activeTab,
   setProject,
+  reloadSavedProject,
   updatePanel: updatePanelInProject,
   refreshBanner: () => renderProjectBanner(),
   apiFetch,
@@ -403,6 +405,7 @@ async function refreshProjectList(preferredProjectId = null) {
     await selectProject(target.id);
   } else {
     state.project = null;
+    window.currentProject = null;
     localStorage.removeItem("comicforge_active_project_id");
     renderWorkspaceVisibility();
   }
@@ -412,6 +415,7 @@ async function selectProject(projectId) {
   if (!projectId) return;
   try {
     state.project = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}`);
+    window.currentProject = state.project;
     localStorage.setItem("comicforge_active_project_id", state.project.id);
     renderProjectSelector();
     renderWorkspaceVisibility();
@@ -421,24 +425,98 @@ async function selectProject(projectId) {
   }
 }
 
+async function reloadSavedProject(askConfirmation = true) {
+  if (!state.project || !state.project.id) return null;
+  if (
+    askConfirmation &&
+    !confirm(`Discard unsaved changes and restore "${state.project.title}" from the last saved version on disk?`)
+  ) {
+    return null;
+  }
+  try {
+    const fresh = await apiFetch(`/api/projects/${encodeURIComponent(state.project.id)}`);
+    state.project = fresh;
+    window.currentProject = fresh;
+    renderProjectSelector();
+    renderActiveProject();
+    showToast(`Restored "${fresh.title}" from saved project.`, "info");
+    return fresh;
+  } catch (err) {
+    showToast(`Failed to reload saved project: ${err.message}`, "error");
+    return null;
+  }
+}
+
+function ensureDarkSelectDropdownStyles() {
+  if (document.getElementById("cf-dark-select-fix")) return;
+  const styleEl = document.createElement("style");
+  styleEl.id = "cf-dark-select-fix";
+  styleEl.textContent = `
+    html, select {
+      color-scheme: dark;
+    }
+    select option,
+    select optgroup {
+      background-color: #18181b !important;
+      color: #f4f4f5 !important;
+    }
+    #project-selector {
+      color-scheme: dark;
+    }
+    #project-selector option {
+      background-color: #09090b !important;
+      color: #f4f4f5 !important;
+      font-weight: 600;
+      padding: 6px 10px;
+    }
+  `;
+  document.head.appendChild(styleEl);
+}
+
+function ensureGlobalRevertButton() {
+  let revertBtn = document.getElementById("reload-saved-project-btn");
+  if (revertBtn) return revertBtn;
+
+  const deleteBtn = document.getElementById("delete-project-btn");
+  const selector = document.getElementById("project-selector");
+  const anchor = deleteBtn || selector;
+  if (!anchor || !anchor.parentNode) return null;
+
+  revertBtn = document.createElement("button");
+  revertBtn.id = "reload-saved-project-btn";
+  revertBtn.type = "button";
+  revertBtn.title = "Discard unsaved edits and reload project from disk";
+  revertBtn.className =
+    "ml-1 px-2 py-0.5 rounded-md bg-zinc-800/90 hover:bg-amber-500/20 text-zinc-300 hover:text-amber-300 border border-zinc-700/80 text-[11px] font-semibold transition whitespace-nowrap";
+  revertBtn.innerHTML = "&#x21BA; Revert";
+  revertBtn.addEventListener("click", () => reloadSavedProject(true));
+
+  anchor.parentNode.insertBefore(revertBtn, anchor.nextSibling);
+  return revertBtn;
+}
+
 function renderProjectSelector() {
+  ensureDarkSelectDropdownStyles();
   const selector = document.getElementById("project-selector");
   const deleteBtn = document.getElementById("delete-project-btn");
+  const revertBtn = ensureGlobalRevertButton();
 
   if (!state.projects.length) {
-    selector.innerHTML = `<option value="">No projects yet</option>`;
+    selector.innerHTML = `<option value="" style="background-color:#18181b;color:#a1a1aa;">No projects yet</option>`;
     deleteBtn.classList.add("hidden");
+    if (revertBtn) revertBtn.classList.add("hidden");
     return;
   }
 
   selector.innerHTML = state.projects
     .map((p) => {
       const selected = state.project && state.project.id === p.id ? "selected" : "";
-      return `<option value="${escapeHtml(p.id)}" ${selected}>${escapeHtml(p.title)}</option>`;
+      return `<option value="${escapeHtml(p.id)}" style="background-color:#18181b;color:#f4f4f5;" ${selected}>${escapeHtml(p.title)}</option>`;
     })
     .join("");
 
   deleteBtn.classList.toggle("hidden", !state.project);
+  if (revertBtn) revertBtn.classList.toggle("hidden", !state.project);
 }
 
 function renderWorkspaceVisibility() {

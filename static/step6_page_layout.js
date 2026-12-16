@@ -164,6 +164,12 @@
   }
 
   function findProjectInGlobals() {
+    if (window.ComicForge && typeof window.ComicForge.getProject === "function") {
+      const cfProj = window.ComicForge.getProject();
+      if (cfProj && typeof cfProj === "object") {
+        return cfProj;
+      }
+    }
     if (window.currentProject && typeof window.currentProject === "object") {
       return window.currentProject;
     }
@@ -971,11 +977,37 @@
     updateAimButtonUI();
   }
 
+  function ensureRevertLayoutButton() {
+    let revBtn = document.getElementById("pl-revert-layout-btn");
+    if (revBtn) return revBtn;
+
+    const saveBtn = document.getElementById("pl-save-layout-btn");
+    if (!saveBtn || !saveBtn.parentNode) return null;
+
+    revBtn = document.createElement("button");
+    revBtn.id = "pl-revert-layout-btn";
+    revBtn.type = "button";
+    revBtn.title = "Discard unsaved layout & bubble edits and restore from saved project";
+    revBtn.className =
+      "px-3 py-1.5 rounded-xl bg-zinc-800 hover:bg-rose-950/80 text-zinc-200 hover:text-rose-200 border border-zinc-700 hover:border-rose-600/60 text-xs font-semibold transition disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap";
+    revBtn.innerHTML = "&#x21BA; Revert Changes";
+    revBtn.disabled = !state.dirty;
+    revBtn.addEventListener("click", revertCurrentLayout);
+
+    saveBtn.parentNode.insertBefore(revBtn, saveBtn);
+    return revBtn;
+  }
+
   function updateDirtyBadge() {
     const el = document.getElementById("pl-dirty-indicator");
-    if (!el) return;
-    el.textContent = state.dirty ? "Unsaved changes" : "Saved";
-    el.className = state.dirty ? "text-xs font-mono text-amber-400" : "text-xs font-mono text-emerald-400/80";
+    if (el) {
+      el.textContent = state.dirty ? "Unsaved changes" : "Saved";
+      el.className = state.dirty ? "text-xs font-mono text-amber-400" : "text-xs font-mono text-emerald-400/80";
+    }
+    const revBtn = ensureRevertLayoutButton();
+    if (revBtn) {
+      revBtn.disabled = !state.dirty;
+    }
   }
 
   function ensureDefaultBubbleTails(page) {
@@ -1115,15 +1147,68 @@
       const updated = await res.json();
       if (updated && typeof updated === "object") {
         state.project = updated;
-        if (window.currentProject) window.currentProject = updated;
+        window.currentProject = updated;
+        if (window.ComicForge && typeof window.ComicForge.setProject === "function") {
+          window.ComicForge.setProject(updated, { renderAll: false });
+        }
       }
       state.dirty = false;
       updateDirtyBadge();
+      if (window.ComicForge && typeof window.ComicForge.showToast === "function") {
+        window.ComicForge.showToast(`Saved Page ${page.page_number} layout.`, "success");
+      }
     } catch (err) {
       console.error("Failed to save page layout:", err);
       alert(err.message || "Could not save page layout.");
     } finally {
       if (btn) btn.disabled = false;
+    }
+  }
+
+  async function revertCurrentLayout() {
+    const project = getActiveProject();
+    if (!project) return;
+    const pid = getProjectId(project);
+    if (!pid) return;
+
+    if (
+      state.dirty &&
+      !confirm(`Discard unsaved changes on Page ${state.currentPageNumber} and restore the last saved layout?`)
+    ) {
+      return;
+    }
+
+    const revBtn = document.getElementById("pl-revert-layout-btn");
+    try {
+      if (revBtn) revBtn.disabled = true;
+      const res = await fetch(`/api/projects/${encodeURIComponent(pid)}`);
+      if (!res.ok) throw new Error(`Reload failed (${res.status})`);
+      const fresh = await res.json();
+      if (fresh && typeof fresh === "object") {
+        state.project = fresh;
+        window.currentProject = fresh;
+        state.selectedBubbleId = null;
+        state.aimingTail = false;
+        state.dirty = false;
+        const maxPage = Array.isArray(fresh.pages) && fresh.pages.length
+          ? Math.max(...fresh.pages.map((p) => Number(p.page_number) || 1))
+          : 1;
+        if (state.currentPageNumber > maxPage) {
+          state.currentPageNumber = maxPage;
+        }
+        if (window.ComicForge && typeof window.ComicForge.setProject === "function") {
+          window.ComicForge.setProject(fresh, { renderAll: true });
+        }
+        renderAll();
+        if (window.ComicForge && typeof window.ComicForge.showToast === "function") {
+          window.ComicForge.showToast("Reverted to last saved project state.", "info");
+        }
+      }
+    } catch (err) {
+      console.error("Failed to revert page layout:", err);
+      alert(err.message || "Could not reload saved project.");
+    } finally {
+      updateDirtyBadge();
     }
   }
 
@@ -1662,7 +1747,16 @@
     });
 
     document.getElementById("pl-save-layout-btn")?.addEventListener("click", saveCurrentLayout);
+    document.getElementById("pl-revert-layout-btn")?.addEventListener("click", revertCurrentLayout);
     document.getElementById("pl-export-issue-btn")?.addEventListener("click", exportIssue);
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        if (window.ComicForge && window.ComicForge.getActiveTab && window.ComicForge.getActiveTab() === "page-layout") {
+          e.preventDefault();
+          saveCurrentLayout();
+        }
+      }
+    });
     window.addEventListener("resize", () => {
       if (getActiveProject()) renderAll();
     });
@@ -1670,6 +1764,24 @@
 
   function init() {
     bindEvents();
+    ensureRevertLayoutButton();
+    if (window.ComicForge && typeof window.ComicForge.onProjectRender === "function") {
+      window.ComicForge.onProjectRender((proj) => {
+        const prevId = getProjectId(state.project);
+        const nextId = getProjectId(proj);
+        state.project = proj;
+        if (prevId && nextId && prevId !== nextId) {
+          state.currentPageNumber = 1;
+          state.activeSlotIndex = 0;
+          state.selectedBubbleId = null;
+          state.aimingTail = false;
+          state.dirty = false;
+        } else {
+          state.dirty = false;
+        }
+        renderAll();
+      });
+    }
     ensureProjectLoaded();
     let attempts = 0;
     const timer = setInterval(() => {
