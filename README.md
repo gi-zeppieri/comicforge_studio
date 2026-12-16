@@ -1,7 +1,3 @@
-
-
-https://github.com/user-attachments/assets/ac119960-b67a-4986-ab5c-f3b1cdc713f5
-
 <div align="center">
 
 # ComicForge Studio
@@ -24,6 +20,7 @@ https://github.com/user-attachments/assets/ac119960-b67a-4986-ab5c-f3b1cdc713f5
 <!-- Tip: To embed an auto-playing MP4 video on GitHub, edit README.md in the GitHub web editor and drag-and-drop your .mp4 directly below! -->
 <div align="center">
   <img src="docs/assets/hero_pages.png" alt="ComicForge Studio — Chrome Couriers Issue #1 Showcase" width="100%" />
+  https://github.com/user-attachments/assets/ac119960-b67a-4986-ab5c-f3b1cdc713f5
 </div>
 
 > ### Transparency & Cost
