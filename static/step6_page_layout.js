@@ -425,8 +425,86 @@
     return { tx, ty, theta };
   }
 
+  function getBubbleBoxSizeFactor(bubble, page) {
+    const btype = (bubble?.bubble_type || "speech").toLowerCase();
+    if (btype === "narration") return 1.0;
+    const cw = Number(page?.canvas_width) || CANVAS_W;
+    const ch = Number(page?.canvas_height) || CANVAS_H;
+    const aspect = ch / Math.max(1, cw);
+    const wPct = Math.max(10, Number(bubble?.width) || 28);
+    const hPct = Math.max(5, Number(bubble?.height) || 13.5);
+    const rawMetric = Math.min((wPct / 100) * 0.105, (hPct / 100) * aspect * 0.185);
+    const baselineMetric = 0.28 * 0.105; // Standard 28% x 13.5% speech/thought bubble = 1.00x
+    return Math.max(0.35, rawMetric / baselineMetric);
+  }
+
+  function getEffectiveBubbleFontScale(bubble, page) {
+    const mult = clamp(Number(bubble?.font_scale ?? 1.0) || 1.0, 0.2, 4.0);
+    const boxFactor = getBubbleBoxSizeFactor(bubble, page);
+    return Number(clamp(mult * boxFactor, 0.4, 3.5).toFixed(2));
+  }
+
+  function computeUnclampedFontPx(bubble, boxPxW, boxPxH, dispW) {
+    const baseScale = clamp(Number(bubble?.font_scale ?? 1.0) || 1.0, 0.2, 4.0);
+    const btype = (bubble?.bubble_type || "speech").toLowerCase();
+    if (btype === "narration") {
+      return clamp(dispW * 0.0215 * baseScale, 10, 28);
+    }
+    let fontPx = Math.max(8.5, Math.min(boxPxW * 0.105, boxPxH * 0.185) * baseScale);
+    if (btype === "shout") {
+      fontPx *= 1.08;
+    }
+    return fontPx;
+  }
+
+  function fontSizeToEffectiveScale(bubble, page, actualFontPx, dispW) {
+    const btype = (bubble?.bubble_type || "speech").toLowerCase();
+    if (btype === "narration") {
+      return Number(clamp(actualFontPx / Math.max(1, dispW * 0.0215), 0.4, 3.5).toFixed(2));
+    }
+    const shoutMult = btype === "shout" ? 1.08 : 1.0;
+    const baselineOneX = Math.max(1, dispW * 0.28 * 0.105 * shoutMult);
+    return Number(clamp(actualFontPx / baselineOneX, 0.4, 3.5).toFixed(2));
+  }
+
+  function syncFontScaleSliderUI(bubble, page, capInfo) {
+    const scaleEl = document.getElementById("pl-bubble-fontscale");
+    const scaleValEl = document.getElementById("pl-bubble-fontscale-val");
+    if (!bubble) return;
+
+    const maxAllowed =
+      capInfo && Number.isFinite(capInfo.maxEffScale)
+        ? capInfo.maxEffScale
+        : Number.isFinite(bubble._maxFitEffScale)
+        ? bubble._maxFitEffScale
+        : null;
+
+    let effScale = getEffectiveBubbleFontScale(bubble, page);
+    const hitCap = Boolean(
+      (capInfo && capInfo.hitCap) || (maxAllowed !== null && effScale >= maxAllowed - 0.005)
+    );
+    if (maxAllowed !== null && effScale > maxAllowed) {
+      effScale = maxAllowed;
+    }
+
+    if (scaleEl) {
+      scaleEl.min = "0.4";
+      scaleEl.max = "3.5";
+      scaleEl.value = String(effScale);
+      scaleEl.title = hitCap
+        ? `Max text size for current bubble space (${effScale.toFixed(2)}x) — enlarge bubble to scale text higher`
+        : "";
+    }
+    if (scaleValEl) {
+      scaleValEl.textContent = hitCap ? `${effScale.toFixed(2)}x (MAX)` : `${effScale.toFixed(2)}x`;
+      scaleValEl.title = hitCap
+        ? "No more room inside bubble — drag the corner handle to enlarge the bubble first"
+        : "";
+    }
+  }
+
   function computeInitialFontSize(bubble, boxPxW, boxPxH, dispW) {
-    const baseScale = clamp(Number(bubble.font_scale ?? 1.0) || 1.0, 0.5, 2.5);
+    const baseScale = clamp(Number(bubble.font_scale ?? 1.0) || 1.0, 0.2, 4.0);
     const btype = (bubble.bubble_type || "speech").toLowerCase();
     const text = String(bubble.text ?? "").trim();
 
@@ -633,15 +711,44 @@
           svgPath.setAttribute("d", buildNarrationSvgPath(left, top, right, bottom));
         }
       } else {
-        // Ensure dialogue inside speech/thought/shout ovals never overflows vertically
+        // Ensure dialogue inside speech/thought/shout ovals never overflows vertically or horizontally
         const padY = parseFloat(node.style.paddingTop || "8") * 2;
-        const maxTextH = Math.max(14, (node.clientHeight || 40) - padY);
-        let curSize = parseFloat(span.style.fontSize) || 12;
+        const padX = parseFloat(node.style.paddingLeft || "10") * 2;
+        const boxW = node.clientWidth || parseFloat(node.style.width) || 80;
+        const boxH = node.clientHeight || parseFloat(node.style.height) || 40;
+        const maxTextH = Math.max(14, boxH - padY);
+        const maxTextW = Math.max(16, boxW - padX);
+
+        // Start from the requested unclamped font size so our DOM measurement finds the exact physical ceiling
+        const requestedPx = Number(computeUnclampedFontPx(b, boxW, boxH, dispW).toFixed(2));
+        let curSize = requestedPx;
+        span.style.fontSize = `${curSize}px`;
+
         let guard = 0;
-        while (span.scrollHeight > maxTextH + 1 && curSize > 8.5 && guard < 10) {
-          curSize = Number((curSize * 0.92).toFixed(1));
+        while (
+          (span.scrollHeight > maxTextH + 1 || span.scrollWidth > maxTextW + 1) &&
+          curSize > 8.5 &&
+          guard < 28
+        ) {
+          curSize = Number(Math.max(8.5, curSize * 0.955).toFixed(2));
           span.style.fontSize = `${curSize}px`;
           guard++;
+        }
+
+        const wasCapped = curSize < requestedPx - 0.2;
+        if (wasCapped) {
+          const fittedEffScale = fontSizeToEffectiveScale(b, page, curSize, dispW);
+          const boxFactor = getBubbleBoxSizeFactor(b, page);
+          b._maxFitEffScale = fittedEffScale;
+          b.font_scale = Number(clamp(fittedEffScale / boxFactor, 0.2, 4.0).toFixed(3));
+          if (b.id === state.selectedBubbleId) {
+            syncFontScaleSliderUI(b, page, { maxEffScale: fittedEffScale, hitCap: true });
+          }
+        } else {
+          b._maxFitEffScale = null;
+          if (b.id === state.selectedBubbleId && state.drag?.mode !== "resize") {
+            syncFontScaleSliderUI(b, page, { maxEffScale: null, hitCap: false });
+          }
         }
       }
     });
@@ -967,9 +1074,7 @@
 
     if (speakerEl && document.activeElement !== speakerEl) speakerEl.value = bubble.speaker || "";
     if (textEl && document.activeElement !== textEl) textEl.value = bubble.text || "";
-    const fScale = clamp(Number(bubble.font_scale ?? 1.0) || 1.0, 0.5, 2.5);
-    if (scaleEl) scaleEl.value = String(fScale);
-    if (scaleValEl) scaleValEl.textContent = `${fScale.toFixed(2)}x`;
+    syncFontScaleSliderUI(bubble, page);
     if (hasTailEl) {
       hasTailEl.checked = hasActiveTail(bubble);
       hasTailEl.disabled = curType === "narration";
@@ -1082,9 +1187,13 @@
       if ((b.bubble_type || "speech").toLowerCase() !== "narration") {
         b.height = Number(clamp(state.drag.origH + dyPct * 1.6, 5, 75).toFixed(1));
       }
+      b._maxFitEffScale = null;
     }
     state.dirty = true;
     renderCanvas(getActiveProject(), page);
+    if (state.drag.mode === "resize" && b.id === state.selectedBubbleId) {
+      syncFontScaleSliderUI(b, page);
+    }
     updateDirtyBadge();
   }
 
@@ -1527,8 +1636,11 @@
         const page = ensurePage(getActiveProject(), state.currentPageNumber);
         const bubble = page.bubbles.find((b) => b.id === state.selectedBubbleId);
         if (bubble) {
+          const prevEffScale = getEffectiveBubbleFontScale(bubble, page);
           const nextType = (btypeBtn.dataset.plBtype || "speech").toLowerCase();
           bubble.bubble_type = nextType;
+          const nextBoxFactor = getBubbleBoxSizeFactor(bubble, page);
+          bubble.font_scale = Number(clamp(prevEffScale / nextBoxFactor, 0.2, 4.0).toFixed(3));
           if (nextType === "narration") {
             bubble.tail_x = null;
             bubble.tail_y = null;
@@ -1690,8 +1802,10 @@
       const bubble = page.bubbles.find((b) => b.id === state.selectedBubbleId);
       if (bubble) {
         bubble.text = e.target.value;
+        bubble._maxFitEffScale = null;
         state.dirty = true;
         renderCanvas(project, page);
+        syncFontScaleSliderUI(bubble, page);
         updateDirtyBadge();
       }
     });
@@ -1702,11 +1816,24 @@
       const page = ensurePage(project, state.currentPageNumber);
       const bubble = page.bubbles.find((b) => b.id === state.selectedBubbleId);
       if (bubble) {
-        bubble.font_scale = parseFloat(e.target.value) || 1.0;
-        const valEl = document.getElementById("pl-bubble-fontscale-val");
-        if (valEl) valEl.textContent = `${bubble.font_scale.toFixed(2)}x`;
+        let desiredEffScale = clamp(parseFloat(e.target.value) || 1.0, 0.4, 3.5);
+        if (
+          (bubble.bubble_type || "speech").toLowerCase() !== "narration" &&
+          Number.isFinite(bubble._maxFitEffScale) &&
+          desiredEffScale > bubble._maxFitEffScale
+        ) {
+          desiredEffScale = bubble._maxFitEffScale;
+          e.target.value = String(desiredEffScale);
+        }
+        const boxFactor = getBubbleBoxSizeFactor(bubble, page);
+        bubble.font_scale = Number(clamp(desiredEffScale / boxFactor, 0.2, 4.0).toFixed(3));
         state.dirty = true;
         renderCanvas(project, page);
+        // If renderCanvas discovered a tighter cap, e.target.value & label are already clamped to `X.XXx (MAX)`
+        if (!Number.isFinite(bubble._maxFitEffScale)) {
+          const valEl = document.getElementById("pl-bubble-fontscale-val");
+          if (valEl) valEl.textContent = `${desiredEffScale.toFixed(2)}x`;
+        }
         updateDirtyBadge();
       }
     });
