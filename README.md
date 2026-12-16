@@ -12,7 +12,7 @@
 ## Documentation
 
 - **[INSTALL.md](INSTALLATION_GUIDE.md):** Step-by-step setup for Google Cloud / Vertex AI authentication (`gcloud` ADC) and local installation on native Windows (PowerShell), WSL2, and Ubuntu Linux.
-- **[TUTORIAL.md](TUTORIAL.md):** End-to-end 4-phase walkthrough using the *Chrome Couriers: Issue #1* test project.
+- **[TUTORIAL.md](TUTORIAL_WALKTHROUGH.md):** End-to-end 4-phase walkthrough using the *Chrome Couriers: Issue #1* test project.
 
 ## Quick Start
 
