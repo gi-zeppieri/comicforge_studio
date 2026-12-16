@@ -20,8 +20,9 @@
 <!-- Tip: To embed an auto-playing MP4 video on GitHub, edit README.md in the GitHub web editor and drag-and-drop your .mp4 directly below! -->
 <div align="center">
   <img src="docs/assets/hero_pages.png" alt="ComicForge Studio — Chrome Couriers Issue #1 Showcase" width="100%" />
-  https://github.com/user-attachments/assets/ac119960-b67a-4986-ab5c-f3b1cdc713f5
 </div>
+
+https://github.com/user-attachments/assets/ac119960-b67a-4986-ab5c-f3b1cdc713f5
 
 > ### Transparency & Cost
 > **ComicForge Studio is 100% free and open-source.** There are no subscriptions, paywalls, watermarks, or telemetry. You run it locally on your own machine (Windows, WSL2, or Linux) and connect your own Google Cloud Vertex AI account *(works seamlessly with Google Cloud Free Trial promotional credits)*—plus full **Local-Only (Offline) Mode** for editing saved projects, layouts, speech bubbles, local `rembg` cutouts, and 300 DPI exports without an internet connection.
