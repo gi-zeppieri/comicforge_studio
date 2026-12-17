@@ -45,6 +45,24 @@ const STYLE_PRESETS = {
     shading_style: "painterly",
     lighting_mood: "Soft atmospheric golden-hour diffusion",
     negative_prompt: "3d CGI, plastic skin, neon oversaturation, speech bubbles, text labels, watermark"
+  },
+  non_photo_blue: {
+    art_style: "Traditional comic book rough pencil layout, loose expressive non-photo blue col-erase pencil construction lines, faint anatomical guidelines and perspective grid, unfinished penciller stage ready for hand-inking",
+    color_palette: "Monochrome light cyan-blue pencil (#5BA4E5) on pure stark white Bristol drawing paper (#FFFFFF), zero black ink, zero color fills",
+    line_weight: "sketchy_graphite",
+    shading_style: "flat_unshaded",
+    fallback_shading_style: "crosshatching",
+    lighting_mood: "Flat bright studio drawing board paper, minimal light construction hatching only, zero dark shadows or gradients",
+    negative_prompt: "finished art, black ink, color fills, cel shading, photorealistic, painted, dark background, heavy shadows, screentones, grayscale washes, speech bubbles, text labels, watermark"
+  },
+  clean_graphite: {
+    art_style: "Clean comic book graphite pencil lineart on pure white drawing paper, crisp delicate contour lines, clear character expressions and architectural linework, uncolored pencilled page ready for manual inking or coloring",
+    color_palette: "Light-to-medium neutral graphite gray (#4A4A4A) on pure white paper (#FFFFFF), completely uncolored open white spaces",
+    line_weight: "fine_line",
+    shading_style: "flat_unshaded",
+    fallback_shading_style: "crosshatching",
+    lighting_mood: "Even flat white paper illumination, open unshaded forms with zero dark spot-blacks or gradients",
+    negative_prompt: "color, painted, heavy black ink, spot blacks, heavy crosshatching, dark background, photorealistic, 3d render, gradients, screentones, speech bubbles, text labels, watermark"
   }
 };
 
@@ -1474,7 +1492,21 @@ document.addEventListener("DOMContentLoaded", async () => {
     const initialPages = parseInt(document.getElementById("modal-project-pages").value || "1", 10);
     if (!title) return;
 
-    const preset = STYLE_PRESETS[presetKey] || STYLE_PRESETS.modern_graphic;
+    const rawPreset = STYLE_PRESETS[presetKey] || STYLE_PRESETS.modern_graphic;
+    const cleanStyleAnchor = {
+      art_style: rawPreset.art_style,
+      color_palette: rawPreset.color_palette,
+      line_weight: resolveCompatibleSelectValue("style-line-weight", rawPreset.line_weight, "sketchy_graphite"),
+      shading_style: resolveCompatibleSelectValue(
+        "style-shading-style",
+        rawPreset.shading_style,
+        rawPreset.fallback_shading_style || "crosshatching"
+      ),
+      lighting_mood: rawPreset.lighting_mood,
+      negative_prompt: rawPreset.negative_prompt,
+      aspect_ratio_default: "3:4",
+      is_locked: false
+    };
     try {
       const created = await apiFetch("/api/projects", {
         method: "POST",
@@ -1482,7 +1514,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           title,
           synopsis,
           initial_pages: initialPages,
-          style_anchor: { ...preset, aspect_ratio_default: "3:4", is_locked: false }
+          style_anchor: cleanStyleAnchor
         }
       });
       e.target.reset();
@@ -1495,6 +1527,56 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
+  // Dynamically mount "Non-Photo Blue Pencils" & "Clean Graphite Lineart" buttons and modal options if not already in index.html
+  const NEW_SKETCH_PRESETS = [
+    { key: "non_photo_blue", label: "Non-Photo Blue Pencils", modalLabel: "Non-Photo Blue Pencils (Print & Hand-Ink)" },
+    { key: "clean_graphite", label: "Clean Graphite Lineart", modalLabel: "Clean Graphite Lineart (Print & Color)" }
+  ];
+
+  const existingPresetBtns = document.querySelectorAll(".style-preset-btn");
+  if (existingPresetBtns.length > 0) {
+    const lastBtn = existingPresetBtns[existingPresetBtns.length - 1];
+    const presetContainer = lastBtn.parentElement;
+    if (presetContainer) {
+      NEW_SKETCH_PRESETS.forEach(({ key, label }) => {
+        if (!presetContainer.querySelector(`[data-style-preset="${key}"]`)) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.dataset.stylePreset = key;
+          btn.className = lastBtn.className;
+          btn.textContent = label;
+          presetContainer.appendChild(btn);
+        }
+      });
+    }
+  }
+
+  const modalPresetSelect = document.getElementById("modal-project-preset");
+  if (modalPresetSelect) {
+    NEW_SKETCH_PRESETS.forEach(({ key, modalLabel }) => {
+      if (!modalPresetSelect.querySelector(`option[value="${key}"]`)) {
+        const opt = document.createElement("option");
+        opt.value = key;
+        opt.textContent = modalLabel;
+        opt.style.backgroundColor = "#18181b";
+        opt.style.color = "#f4f4f5";
+        modalPresetSelect.appendChild(opt);
+      }
+    });
+  }
+
+  function resolveCompatibleSelectValue(selectId, preferred, fallback) {
+    const sel = document.getElementById(selectId);
+    if (!sel) return fallback || preferred;
+    const values = Array.from(sel.options).map((o) => o.value);
+    if (values.includes(preferred)) return preferred;
+    // Check common unshaded/flat option names if present in index.html / models.py
+    for (const candidate of ["flat_fill", "flat", "lineart_only", "none", "minimal", fallback]) {
+      if (candidate && values.includes(candidate)) return candidate;
+    }
+    return values[0] || fallback || preferred;
+  }
+
   document.querySelectorAll(".style-preset-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (!state.project || state.project.style_anchor.is_locked) return;
@@ -1502,8 +1584,16 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (!preset) return;
       document.getElementById("style-art-style").value = preset.art_style;
       document.getElementById("style-color-palette").value = preset.color_palette;
-      document.getElementById("style-line-weight").value = preset.line_weight;
-      document.getElementById("style-shading-style").value = preset.shading_style;
+      document.getElementById("style-line-weight").value = resolveCompatibleSelectValue(
+        "style-line-weight",
+        preset.line_weight,
+        "sketchy_graphite"
+      );
+      document.getElementById("style-shading-style").value = resolveCompatibleSelectValue(
+        "style-shading-style",
+        preset.shading_style,
+        preset.fallback_shading_style || "crosshatching"
+      );
       document.getElementById("style-lighting-mood").value = preset.lighting_mood;
       document.getElementById("style-negative-prompt").value = preset.negative_prompt;
       document.getElementById("style-save-hint").textContent = "Preset loaded — click Save Style Settings.";
