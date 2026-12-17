@@ -89,6 +89,41 @@ const connectivityListeners = [];
 // Utilities & API Client
 // ---------------------------------------------------------------------------
 
+function resolveCompatibleSelectValue(selectId, preferred, fallback) {
+  const sel = document.getElementById(selectId);
+  if (!sel) return fallback || preferred;
+  const values = Array.from(sel.options).map((o) => o.value);
+  if (values.includes(preferred)) return preferred;
+  for (const candidate of ["flat_fill", "flat", "lineart_only", "none", "minimal", fallback]) {
+    if (candidate && values.includes(candidate)) return candidate;
+  }
+  return values[0] || fallback || preferred;
+}
+
+function buildCleanStyleAnchorFromPreset(presetKey) {
+  const rawPreset = STYLE_PRESETS[presetKey];
+  if (!rawPreset) return null;
+  const currentRatio =
+    document.getElementById("style-aspect-ratio")?.value ||
+    state.project?.style_anchor?.aspect_ratio_default ||
+    "3:4";
+  return {
+    art_style: rawPreset.art_style,
+    color_palette: rawPreset.color_palette,
+    line_weight: resolveCompatibleSelectValue("style-line-weight", rawPreset.line_weight, "sketchy_graphite"),
+    shading_style: resolveCompatibleSelectValue(
+      "style-shading-style",
+      rawPreset.shading_style,
+      rawPreset.fallback_shading_style || "crosshatching"
+    ),
+    lighting_mood: rawPreset.lighting_mood,
+    negative_prompt: rawPreset.negative_prompt,
+    aspect_ratio_default: currentRatio,
+    reference_image_paths: [],
+    is_locked: false
+  };
+}
+
 function escapeHtml(value) {
   const div = document.createElement("div");
   div.textContent = value ?? "";
@@ -179,6 +214,7 @@ window.ComicForge = {
   getActiveTab: () => state.activeTab,
   setProject,
   reloadSavedProject,
+  openSaveAsModal: () => openSaveAsModal(),
   updatePanel: updatePanelInProject,
   refreshBanner: () => renderProjectBanner(),
   apiFetch,
@@ -513,16 +549,41 @@ function ensureGlobalRevertButton() {
   return revertBtn;
 }
 
+function ensureGlobalSaveAsButton() {
+  let saveAsBtn = document.getElementById("save-as-project-btn");
+  if (saveAsBtn) return saveAsBtn;
+
+  const revertBtn = ensureGlobalRevertButton();
+  const deleteBtn = document.getElementById("delete-project-btn");
+  const selector = document.getElementById("project-selector");
+  const anchor = revertBtn || deleteBtn || selector;
+  if (!anchor || !anchor.parentNode) return null;
+
+  saveAsBtn = document.createElement("button");
+  saveAsBtn.id = "save-as-project-btn";
+  saveAsBtn.type = "button";
+  saveAsBtn.title = "Save As / Clone current project into a new workspace (Ctrl+Shift+S)";
+  saveAsBtn.className =
+    "ml-1 px-2.5 py-0.5 rounded-md bg-amber-500/15 hover:bg-amber-500 text-amber-300 hover:text-zinc-950 border border-amber-500/40 text-[11px] font-bold transition whitespace-nowrap";
+  saveAsBtn.innerHTML = "&#x29C9; Save As...";
+  saveAsBtn.addEventListener("click", () => openSaveAsModal());
+
+  anchor.parentNode.insertBefore(saveAsBtn, anchor.nextSibling);
+  return saveAsBtn;
+}
+
 function renderProjectSelector() {
   ensureDarkSelectDropdownStyles();
   const selector = document.getElementById("project-selector");
   const deleteBtn = document.getElementById("delete-project-btn");
   const revertBtn = ensureGlobalRevertButton();
+  const saveAsBtn = ensureGlobalSaveAsButton();
 
   if (!state.projects.length) {
     selector.innerHTML = `<option value="" style="background-color:#18181b;color:#a1a1aa;">No projects yet</option>`;
     deleteBtn.classList.add("hidden");
     if (revertBtn) revertBtn.classList.add("hidden");
+    if (saveAsBtn) saveAsBtn.classList.add("hidden");
     return;
   }
 
@@ -535,6 +596,7 @@ function renderProjectSelector() {
 
   deleteBtn.classList.toggle("hidden", !state.project);
   if (revertBtn) revertBtn.classList.toggle("hidden", !state.project);
+  if (saveAsBtn) saveAsBtn.classList.toggle("hidden", !state.project);
 }
 
 function renderWorkspaceVisibility() {
@@ -1350,6 +1412,236 @@ function closeNewProjectModal() {
   document.getElementById("new-project-modal").classList.add("hidden");
 }
 
+function collectCurrentProjectSnapshot() {
+  if (!state.project) return null;
+  const snap = JSON.parse(JSON.stringify(state.project));
+
+  // Capture unsubmitted Tab 1 Style Anchor form edits if unlocked
+  if (snap.style_anchor && !snap.style_anchor.is_locked) {
+    const artEl = document.getElementById("style-art-style");
+    if (artEl) {
+      snap.style_anchor = collectStyleFormPayload(false);
+    }
+  }
+
+  // Capture unsubmitted Tab 2 Script Editor draft text & target pages if present
+  const scriptEl = document.getElementById("script-editor-textarea");
+  if (scriptEl && state.activeTab === "script-storyboard") {
+    snap.script_text = scriptEl.value;
+  }
+  const targetPagesEl = document.getElementById("script-target-pages");
+  if (targetPagesEl && state.activeTab === "script-storyboard") {
+    const parsed = parseInt(targetPagesEl.value || "1", 10);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      snap.target_page_count = Math.min(30, parsed);
+    }
+  }
+
+  return snap;
+}
+
+function ensureSaveAsModalMounted() {
+  let modal = document.getElementById("save-as-project-modal");
+  if (modal) return modal;
+
+  const presetOptionsHtml = [
+    `<option value="__keep__" style="background-color:#18181b;color:#f4f4f5;">Keep Current Project Style Settings</option>`,
+    `<option value="modern_graphic" style="background-color:#18181b;color:#f4f4f5;">Modern Western Graphic Novel</option>`,
+    `<option value="seinen_manga" style="background-color:#18181b;color:#f4f4f5;">Seinen Manga (B&amp;W Screentones)</option>`,
+    `<option value="ligne_claire" style="background-color:#18181b;color:#f4f4f5;">Franco-Belgian Ligne Claire</option>`,
+    `<option value="cyberpunk_noir" style="background-color:#18181b;color:#f4f4f5;">Cyberpunk Noir</option>`,
+    `<option value="indie_watercolor" style="background-color:#18181b;color:#f4f4f5;">Indie Watercolor &amp; Ink</option>`,
+    `<option value="non_photo_blue" style="background-color:#18181b;color:#f4f4f5;">Non-Photo Blue Pencils (Print &amp; Hand-Ink)</option>`,
+    `<option value="clean_graphite" style="background-color:#18181b;color:#f4f4f5;">Clean Graphite Lineart (Print &amp; Color)</option>`
+  ].join("");
+
+  modal = document.createElement("div");
+  modal.id = "save-as-project-modal";
+  modal.className =
+    "hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4";
+  modal.innerHTML = `
+    <div class="w-full max-w-lg rounded-2xl bg-zinc-900 border border-zinc-800 shadow-2xl overflow-hidden">
+      <div class="px-5 py-4 bg-zinc-950/80 border-b border-zinc-800 flex items-center justify-between">
+        <div>
+          <h3 class="text-sm sm:text-base font-bold text-white flex items-center gap-2">
+            <span class="text-amber-400">&#x29C9;</span>
+            <span>Save Project As...</span>
+          </h3>
+          <p id="save-as-source-subtitle" class="text-[11px] text-zinc-400 mt-0.5"></p>
+        </div>
+        <button type="button" id="close-save-as-modal-btn"
+          class="w-7 h-7 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs flex items-center justify-center transition">
+          &#x2715;
+        </button>
+      </div>
+
+      <form id="save-as-project-form" class="p-5 space-y-4 text-xs">
+        <div>
+          <label for="save-as-title-input" class="block text-[10px] uppercase tracking-wider font-bold text-zinc-400 mb-1">
+            New Project Title
+          </label>
+          <input id="save-as-title-input" type="text" required maxlength="160"
+            placeholder="e.g. The Clockmaker's Key — Graphite"
+            class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2.5 text-sm text-white font-semibold focus:outline-none focus:border-amber-500" />
+        </div>
+
+        <div>
+          <label for="save-as-synopsis-input" class="block text-[10px] uppercase tracking-wider font-bold text-zinc-400 mb-1">
+            Synopsis
+          </label>
+          <textarea id="save-as-synopsis-input" rows="2" maxlength="3000"
+            class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2 text-xs text-zinc-200 focus:outline-none focus:border-amber-500"></textarea>
+        </div>
+
+        <div>
+          <label for="save-as-clone-mode" class="block text-[10px] uppercase tracking-wider font-bold text-zinc-400 mb-1">
+            What to Carry Into the New Project
+          </label>
+          <select id="save-as-clone-mode"
+            class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3 py-2.5 text-xs text-zinc-100 font-medium focus:outline-none focus:border-amber-500">
+            <option value="full" style="background-color:#18181b;color:#f4f4f5;">Full Duplicate — Everything (Cast, World, Script, Panels, Images &amp; Page Layouts)</option>
+            <option value="restyle" style="background-color:#18181b;color:#f4f4f5;">Restyle Branch — Keep Cast, World, Script &amp; Storyboard (Clear Generated Images)</option>
+            <option value="new_issue" style="background-color:#18181b;color:#f4f4f5;">Next Issue / Episode — Keep Locked Style, Cast &amp; Location Sheets (Blank Script &amp; Page 1)</option>
+          </select>
+        </div>
+
+        <div>
+          <label for="save-as-style-preset" class="block text-[10px] uppercase tracking-wider font-bold text-zinc-400 mb-1">
+            Art Style Preset for New Project
+          </label>
+          <select id="save-as-style-preset"
+            class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-amber-500">
+            ${presetOptionsHtml}
+          </select>
+        </div>
+
+        <label class="flex items-start gap-2.5 rounded-xl bg-zinc-950/90 border border-zinc-800/90 p-3 cursor-pointer select-none">
+          <input id="save-as-include-unsaved" type="checkbox" checked
+            class="mt-0.5 rounded bg-zinc-900 border-zinc-700 text-amber-500 focus:ring-amber-500" />
+          <span class="text-[11px] text-zinc-300 leading-relaxed">
+            <strong class="text-zinc-100">Include current on-screen edits</strong> in the new copy while leaving the original saved project untouched on disk.
+          </span>
+        </label>
+
+        <div class="pt-1 flex items-center justify-end gap-2.5 border-t border-zinc-800/80">
+          <button type="button" id="cancel-save-as-btn"
+            class="rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 px-4 py-2 text-xs font-semibold transition">
+            Cancel
+          </button>
+          <button type="submit" id="confirm-save-as-btn"
+            class="rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-zinc-950 font-bold px-5 py-2 text-xs shadow-lg shadow-amber-500/15 transition">
+            &#x29C9; Save As New Project
+          </button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  document.body.appendChild(modal);
+
+  document.getElementById("close-save-as-modal-btn")?.addEventListener("click", closeSaveAsModal);
+  document.getElementById("cancel-save-as-btn")?.addEventListener("click", closeSaveAsModal);
+  modal.addEventListener("click", (e) => {
+    if (e.target === modal) closeSaveAsModal();
+  });
+
+  document.getElementById("save-as-project-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.project) return;
+
+    const sourceId = state.project.id;
+    const sourceTitle = state.project.title;
+    const newTitle = document.getElementById("save-as-title-input").value.trim();
+    const newSynopsis = document.getElementById("save-as-synopsis-input").value.trim();
+    const cloneMode = document.getElementById("save-as-clone-mode").value || "full";
+    const presetChoice = document.getElementById("save-as-style-preset").value || "__keep__";
+    const includeUnsaved = Boolean(document.getElementById("save-as-include-unsaved")?.checked);
+    const submitBtn = document.getElementById("confirm-save-as-btn");
+
+    if (!newTitle) return;
+
+    const styleOverride =
+      presetChoice !== "__keep__" ? buildCleanStyleAnchorFromPreset(presetChoice) : null;
+    const snapshot = includeUnsaved ? collectCurrentProjectSnapshot() : null;
+
+    try {
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = "Cloning Workspace...";
+      }
+      const created = await apiFetch(
+        `/api/projects/${encodeURIComponent(sourceId)}/save-as`,
+        {
+          method: "POST",
+          body: {
+            title: newTitle,
+            synopsis: newSynopsis,
+            clone_mode: cloneMode,
+            style_anchor_override: styleOverride,
+            project_snapshot: snapshot
+          }
+        }
+      );
+      closeSaveAsModal();
+      showToast(
+        `Saved as "${created.title}" — original "${sourceTitle}" kept untouched.`,
+        "success"
+      );
+      await refreshProjectList(created.id);
+      if (cloneMode === "restyle") {
+        switchStudioTab("cast-world");
+      }
+    } catch (err) {
+      showToast(`Save As failed: ${err.message}`, "error");
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.innerHTML = "&#x29C9; Save As New Project";
+      }
+    }
+  });
+
+  return modal;
+}
+
+function openSaveAsModal() {
+  if (!state.project) {
+    showToast("Open or create a project first before using Save As.", "info");
+    return;
+  }
+  const modal = ensureSaveAsModalMounted();
+  const titleInput = document.getElementById("save-as-title-input");
+  const synopsisInput = document.getElementById("save-as-synopsis-input");
+  const subtitle = document.getElementById("save-as-source-subtitle");
+  const cloneModeSel = document.getElementById("save-as-clone-mode");
+  const stylePresetSel = document.getElementById("save-as-style-preset");
+  const includeUnsavedChk = document.getElementById("save-as-include-unsaved");
+
+  if (subtitle) {
+    subtitle.textContent = `Source project "${state.project.title}" (${state.project.id}) will remain untouched.`;
+  }
+  if (titleInput) {
+    titleInput.value = `${state.project.title} (Copy)`;
+  }
+  if (synopsisInput) {
+    synopsisInput.value = state.project.synopsis || "";
+  }
+  if (cloneModeSel) cloneModeSel.value = "full";
+  if (stylePresetSel) stylePresetSel.value = "__keep__";
+  if (includeUnsavedChk) includeUnsavedChk.checked = true;
+
+  modal.classList.remove("hidden");
+  if (titleInput) {
+    titleInput.focus();
+    titleInput.select();
+  }
+}
+window.openSaveAsModal = openSaveAsModal;
+
+function closeSaveAsModal() {
+  document.getElementById("save-as-project-modal")?.classList.add("hidden");
+}
+
 function openEditModal(type, id) {
   if (!state.project) return;
   document.getElementById("edit-entity-type").value = type;
@@ -1565,18 +1857,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
-  function resolveCompatibleSelectValue(selectId, preferred, fallback) {
-    const sel = document.getElementById(selectId);
-    if (!sel) return fallback || preferred;
-    const values = Array.from(sel.options).map((o) => o.value);
-    if (values.includes(preferred)) return preferred;
-    // Check common unshaded/flat option names if present in index.html / models.py
-    for (const candidate of ["flat_fill", "flat", "lineart_only", "none", "minimal", fallback]) {
-      if (candidate && values.includes(candidate)) return candidate;
-    }
-    return values[0] || fallback || preferred;
-  }
-
   document.querySelectorAll(".style-preset-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (!state.project || state.project.style_anchor.is_locked) return;
@@ -1785,7 +2065,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (e.key === "Escape") {
       closeLightbox();
       closeNewProjectModal();
+      closeSaveAsModal();
       closeEditModal();
+    }
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "s") {
+      if (state.project) {
+        e.preventDefault();
+        openSaveAsModal();
+      }
     }
   });
 

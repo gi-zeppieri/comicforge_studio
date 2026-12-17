@@ -13,12 +13,14 @@ Serves:
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 import io
 import logging
 import os
 from pathlib import Path
-from typing import Annotated
+import shutil
+from typing import Annotated, Any
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
@@ -113,6 +115,24 @@ class OfflineModeToggleRequest(BaseModel):
     """Explicit offline / local-only mode toggle payload."""
 
     offline: bool
+
+
+class ProjectSaveAsRequest(BaseModel):
+    """Payload for cloning ('Save As') an existing project into a new independent workspace."""
+
+    title: str = Field(..., min_length=1, max_length=160)
+    synopsis: str | None = Field(default=None, max_length=3000)
+    clone_mode: str = Field(
+        default="full",
+        pattern="^(full|restyle|new_issue)$",
+        description=(
+            "full: copy everything including all generated images; "
+            "restyle: keep cast, world, script, storyboard & bubbles but clear generated images for a new art style; "
+            "new_issue: keep style bible, locked cast & location sheets, reset script & pages for next issue."
+        ),
+    )
+    style_anchor_override: StyleAnchor | None = Field(default=None)
+    project_snapshot: Project | None = Field(default=None)
 
 
 class GenerateSheetRequest(BaseModel):
@@ -451,6 +471,201 @@ async def save_project(project_id: str, project: Project, storage: StorageDep) -
             detail=f"Payload project.id '{project.id}' does not match URL project_id '{validated_id}'.",
         )
     return storage.save_project(project)
+
+
+def _rewrite_workspace_paths(obj: Any, src_id: str, new_id: str) -> Any:
+    """Recursively rewrite '/workspace/{src_id}/...' paths in strings, lists, and dict keys/values."""
+    if isinstance(obj, str):
+        src_web = f"/workspace/{src_id}/"
+        new_web = f"/workspace/{new_id}/"
+        if src_web in obj:
+            obj = obj.replace(src_web, new_web)
+        src_rel = f"workspace/{src_id}/"
+        new_rel = f"workspace/{new_id}/"
+        if obj.startswith(src_rel):
+            obj = new_rel + obj[len(src_rel) :]
+        return obj
+    if isinstance(obj, list):
+        return [_rewrite_workspace_paths(item, src_id, new_id) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            _rewrite_workspace_paths(k, src_id, new_id): _rewrite_workspace_paths(v, src_id, new_id)
+            for k, v in obj.items()
+        }
+    return obj
+
+
+def _copy_project_assets_sync(
+    src_dir: Path,
+    dst_dir: Path,
+    clone_mode: str,
+    keep_style_ref_paths: list[str],
+    src_id: str,
+) -> None:
+    """Copy physical image/export files from src_dir to dst_dir according to clone_mode."""
+    if not src_dir.is_dir() or clone_mode == "restyle":
+        return
+
+    if clone_mode == "full":
+        for entry in src_dir.iterdir():
+            if entry.name == "project.json" or entry.name.endswith(".lock"):
+                continue
+            target = dst_dir / entry.name
+            if entry.is_dir():
+                shutil.copytree(entry, target, dirs_exist_ok=True)
+            elif entry.is_file():
+                shutil.copy2(entry, target)
+        return
+
+    if clone_mode == "new_issue":
+        for folder_name in ("cast", "locations"):
+            folder_src = src_dir / folder_name
+            if folder_src.is_dir():
+                shutil.copytree(folder_src, dst_dir / folder_name, dirs_exist_ok=True)
+        # Also copy any StyleAnchor reference frames stored under exports/
+        prefix = f"/workspace/{src_id}/"
+        for web_path in keep_style_ref_paths:
+            cleaned = web_path.strip()
+            if cleaned.startswith(prefix):
+                rel_part = cleaned[len(prefix) :]
+                src_file = (src_dir / rel_part).resolve()
+                dst_file = (dst_dir / rel_part).resolve()
+                if src_file.is_file() and str(dst_file).startswith(str(dst_dir.resolve())):
+                    dst_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_file, dst_file)
+
+
+@app.post(
+    "/api/projects/{project_id}/save-as",
+    response_model=Project,
+    status_code=status.HTTP_201_CREATED,
+    tags=["projects"],
+)
+async def save_project_as(
+    project_id: str,
+    payload: ProjectSaveAsRequest,
+    storage: StorageDep,
+) -> Project:
+    """
+    Clone an existing project into a new workspace ('Save As') while leaving the
+    original project on disk completely untouched.
+    """
+    src_id = storage.validate_project_id(project_id)
+    disk_source = storage.load_project(src_id)
+
+    source_dict = (
+        payload.project_snapshot.model_dump(mode="json")
+        if payload.project_snapshot is not None
+        else disk_source.model_dump(mode="json")
+    )
+
+    new_title = payload.title.strip()
+    resolved_synopsis = (
+        payload.synopsis.strip()
+        if payload.synopsis is not None
+        else str(source_dict.get("synopsis") or "")
+    )
+
+    initial_style = payload.style_anchor_override or disk_source.style_anchor
+    try:
+        created_shell = storage.create_project(
+            title=new_title,
+            synopsis=resolved_synopsis,
+            style_anchor=initial_style,
+            initial_pages=1,
+        )
+    except StorageError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    new_id = created_shell.id
+    shell_dict = created_shell.model_dump(mode="json")
+
+    src_dir = (WORKSPACE_DIR / src_id).resolve()
+    dst_dir = (WORKSPACE_DIR / new_id).resolve()
+
+    orig_style_refs: list[str] = list(
+        (source_dict.get("style_anchor") or {}).get("reference_image_paths") or []
+    )
+    keep_style_refs = orig_style_refs if payload.style_anchor_override is None else []
+
+    try:
+        await asyncio.to_thread(
+            _copy_project_assets_sync,
+            src_dir,
+            dst_dir,
+            payload.clone_mode,
+            keep_style_refs,
+            src_id,
+        )
+
+        cloned_dict = _rewrite_workspace_paths(source_dict, src_id, new_id)
+        cloned_dict["id"] = new_id
+        cloned_dict["title"] = new_title
+        cloned_dict["synopsis"] = resolved_synopsis
+
+        for ts_field in ("created_at", "updated_at"):
+            if ts_field in shell_dict:
+                cloned_dict[ts_field] = shell_dict[ts_field]
+
+        if payload.style_anchor_override is not None:
+            override_dict = payload.style_anchor_override.model_dump(mode="json")
+            override_dict["reference_image_paths"] = []
+            override_dict["is_locked"] = False
+            cloned_dict["style_anchor"] = override_dict
+
+        if payload.clone_mode == "restyle":
+            sa = cloned_dict.get("style_anchor") or {}
+            sa["reference_image_paths"] = []
+            sa["is_locked"] = False
+            cloned_dict["style_anchor"] = sa
+
+            for ch in cloned_dict.get("characters") or []:
+                ch["turnaround_image_path"] = None
+                if "expression_sheet_path" in ch:
+                    ch["expression_sheet_path"] = None
+                ch["is_locked"] = False
+
+            for loc in cloned_dict.get("locations") or []:
+                loc["reference_image_path"] = None
+                loc["is_locked"] = False
+
+            for pn in cloned_dict.get("panels") or []:
+                pn["candidates"] = []
+                pn["approved_image_path"] = None
+                if "qa_report" in pn:
+                    pn["qa_report"] = None
+                if "candidate_qa" in pn:
+                    pn["candidate_qa"] = {}
+                if "layer_cutouts" in pn:
+                    pn["layer_cutouts"] = {}
+
+            for pg in cloned_dict.get("pages") or []:
+                if "exported_image_path" in pg:
+                    pg["exported_image_path"] = None
+                for slot in pg.get("slots") or []:
+                    if "image_path" in slot:
+                        slot["image_path"] = None
+
+        elif payload.clone_mode == "new_issue":
+            if "script_text" in cloned_dict:
+                cloned_dict["script_text"] = ""
+            if "target_page_count" in cloned_dict:
+                cloned_dict["target_page_count"] = 1
+            cloned_dict["panels"] = []
+            cloned_dict["pages"] = shell_dict.get("pages") or []
+
+        cloned_project = Project.model_validate(cloned_dict)
+        return storage.save_project(cloned_project)
+    except Exception as exc:
+        try:
+            storage.delete_project(new_id)
+        except Exception:
+            pass
+        logger.error("Save-As failed for '%s' -> '%s': %s", src_id, new_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to clone project: {exc}",
+        ) from exc
 
 
 @app.delete("/api/projects/{project_id}", status_code=status.HTTP_200_OK, tags=["projects"])

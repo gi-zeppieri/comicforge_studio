@@ -1100,6 +1100,23 @@
     revBtn.addEventListener("click", revertCurrentLayout);
 
     saveBtn.parentNode.insertBefore(revBtn, saveBtn);
+
+    if (!document.getElementById("pl-save-as-btn")) {
+      const saveAsBtn = document.createElement("button");
+      saveAsBtn.id = "pl-save-as-btn";
+      saveAsBtn.type = "button";
+      saveAsBtn.title = "Save current workspace into a new project copy without modifying the original project";
+      saveAsBtn.className =
+        "px-3 py-1.5 rounded-xl bg-zinc-800 hover:bg-amber-500 hover:text-zinc-950 text-amber-300 border border-amber-500/40 text-xs font-bold transition whitespace-nowrap";
+      saveAsBtn.innerHTML = "&#x29C9; Save As...";
+      saveAsBtn.addEventListener("click", () => {
+        if (window.ComicForge && typeof window.ComicForge.openSaveAsModal === "function") {
+          window.ComicForge.openSaveAsModal();
+        }
+      });
+      saveBtn.parentNode.insertBefore(saveAsBtn, saveBtn.nextSibling);
+    }
+
     return revBtn;
   }
 
