@@ -79,6 +79,8 @@ const state = {
   imageModel: "gemini-3.1-flash-image",
   textModel: "gemini-4-carbon",
   offlineBannerDismissed: false,
+  styleFormDirty: false,
+  selectedStyleHistoryPath: "",
   styleSync: null,
   rateLimit: {
     configured_rpm: 6,
@@ -251,6 +253,7 @@ window.ComicForge = {
     if (typeof fn === "function") connectivityListeners.push(fn);
   },
   getStyleSync: () => state.styleSync,
+  applyStyleSync: (rep) => applyStyleSyncReport(rep),
   getRateLimit: () => state.rateLimit,
   fetchRateLimitStatus: () => fetchRateLimitStatus(),
   setRateLimitRpm: (rpm) => setRateLimitRpm(rpm),
@@ -389,12 +392,220 @@ function jumpToStyleRestyleBar() {
 }
 window.jumpToStyleRestyleBar = jumpToStyleRestyleBar;
 
+async function flushPendingStyleFormIfDirty() {
+  if (!state.project || state.project.style_anchor?.is_locked || !state.styleFormDirty) {
+    return false;
+  }
+  const artEl = document.getElementById("style-art-style");
+  if (!artEl) return false;
+  const savedStyle = await apiFetch(
+    `/api/projects/${encodeURIComponent(state.project.id)}/style`,
+    { method: "PUT", body: collectStyleFormPayload(false) }
+  );
+  state.project.style_anchor = savedStyle;
+  state.styleFormDirty = false;
+  const hint = document.getElementById("style-save-hint");
+  if (hint) hint.textContent = "Auto-saved Style Settings ✓";
+  await fetchStyleSyncStatus();
+  return true;
+}
+
+function formatVersionOptionLabel(v, totalCount) {
+  const styleFlag = v.in_current_style === false ? " [Old Style]" : "";
+  const activeFlag = v.is_active ? " ★ Active" : "";
+  return `#${v.index}/${totalCount} • ${v.kind} (${v.created_label})${styleFlag}${activeFlag}`;
+}
+
+async function selectCharacterSheetVersion(characterId, view = "turnaround", targetPath = "") {
+  if (!state.project || !targetPath) return;
+  const busyKey = `char:${characterId}`;
+  state.busyKeys.add(busyKey);
+  renderCharacterGrid();
+  try {
+    const res = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/characters/${encodeURIComponent(characterId)}/select-sheet`,
+      { method: "POST", body: { path: targetPath, view } }
+    );
+    replaceCharacterInState(res.character);
+    if (res.style_sync) applyStyleSyncReport(res.style_sync);
+    else renderCharacterGrid();
+    notifyListeners();
+  } catch (err) {
+    showToast(`Could not switch ${view} image: ${err.message}`, "error");
+  } finally {
+    state.busyKeys.delete(busyKey);
+    renderCharacterGrid();
+  }
+}
+window.selectCharacterSheetVersion = selectCharacterSheetVersion;
+
+async function stepCharacterSheetVersion(characterId, view = "turnaround", delta = -1) {
+  const sc = (state.styleSync?.characters || []).find((c) => c.id === characterId);
+  if (!sc) return;
+  const versions = (view === "expressions" ? sc.expression_versions : sc.turnaround_versions) || [];
+  if (!versions.length) return;
+  const activeIdx = versions.findIndex((v) => v.is_active);
+  let targetIdx = activeIdx >= 0 ? activeIdx + delta : versions.length - 1;
+  targetIdx = Math.max(0, Math.min(versions.length - 1, targetIdx));
+  if (targetIdx === activeIdx) return;
+  await selectCharacterSheetVersion(characterId, view, versions[targetIdx].path);
+}
+window.stepCharacterSheetVersion = stepCharacterSheetVersion;
+
+async function deleteCharacterSheetFromDisk(characterId, view = "turnaround", targetPath = "") {
+  if (!state.project || !targetPath) return;
+  const fname = targetPath.split("/").pop() || targetPath;
+  if (
+    !confirm(
+      `Permanently delete "${fname}" from your hard drive?\n\nThis removes the image file from disk and cannot be undone.`
+    )
+  ) {
+    return;
+  }
+  const busyKey = `char:${characterId}`;
+  state.busyKeys.add(busyKey);
+  renderCharacterGrid();
+  try {
+    const res = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/characters/${encodeURIComponent(characterId)}/sheet-file?path=${encodeURIComponent(targetPath)}&view=${encodeURIComponent(view)}`,
+      { method: "DELETE" }
+    );
+    replaceCharacterInState(res.character);
+    if (res.style_sync) applyStyleSyncReport(res.style_sync);
+    else renderCharacterGrid();
+    notifyListeners();
+    showToast(`Permanently deleted "${fname}" from hard drive.`, "info");
+  } catch (err) {
+    showToast(`Delete from HD failed: ${err.message}`, "error");
+  } finally {
+    state.busyKeys.delete(busyKey);
+    renderCharacterGrid();
+  }
+}
+window.deleteCharacterSheetFromDisk = deleteCharacterSheetFromDisk;
+
+async function selectLocationSheetVersion(locationId, targetPath = "") {
+  if (!state.project || !targetPath) return;
+  const busyKey = `loc:${locationId}`;
+  state.busyKeys.add(busyKey);
+  renderLocationGrid();
+  try {
+    const res = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/locations/${encodeURIComponent(locationId)}/select-sheet`,
+      { method: "POST", body: { path: targetPath } }
+    );
+    replaceLocationInState(res.location);
+    if (res.style_sync) applyStyleSyncReport(res.style_sync);
+    else renderLocationGrid();
+    notifyListeners();
+  } catch (err) {
+    showToast(`Could not switch location image: ${err.message}`, "error");
+  } finally {
+    state.busyKeys.delete(busyKey);
+    renderLocationGrid();
+  }
+}
+window.selectLocationSheetVersion = selectLocationSheetVersion;
+
+async function stepLocationSheetVersion(locationId, delta = -1) {
+  const sl = (state.styleSync?.locations || []).find((l) => l.id === locationId);
+  const versions = sl?.reference_versions || [];
+  if (!versions.length) return;
+  const activeIdx = versions.findIndex((v) => v.is_active);
+  let targetIdx = activeIdx >= 0 ? activeIdx + delta : versions.length - 1;
+  targetIdx = Math.max(0, Math.min(versions.length - 1, targetIdx));
+  if (targetIdx === activeIdx) return;
+  await selectLocationSheetVersion(locationId, versions[targetIdx].path);
+}
+window.stepLocationSheetVersion = stepLocationSheetVersion;
+
+async function deleteLocationSheetFromDisk(locationId, targetPath = "") {
+  if (!state.project || !targetPath) return;
+  const fname = targetPath.split("/").pop() || targetPath;
+  if (
+    !confirm(
+      `Permanently delete "${fname}" from your hard drive?\n\nThis removes the image file from disk and cannot be undone.`
+    )
+  ) {
+    return;
+  }
+  const busyKey = `loc:${locationId}`;
+  state.busyKeys.add(busyKey);
+  renderLocationGrid();
+  try {
+    const res = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/locations/${encodeURIComponent(locationId)}/sheet-file?path=${encodeURIComponent(targetPath)}`,
+      { method: "DELETE" }
+    );
+    replaceLocationInState(res.location);
+    if (res.style_sync) applyStyleSyncReport(res.style_sync);
+    else renderLocationGrid();
+    notifyListeners();
+    showToast(`Permanently deleted "${fname}" from hard drive.`, "info");
+  } catch (err) {
+    showToast(`Delete from HD failed: ${err.message}`, "error");
+  } finally {
+    state.busyKeys.delete(busyKey);
+    renderLocationGrid();
+  }
+}
+window.deleteLocationSheetFromDisk = deleteLocationSheetFromDisk;
+
+async function attachStyleRefFromHistory(targetPath = "") {
+  const chosen = targetPath || document.getElementById("style-history-select")?.value || "";
+  if (!state.project || !chosen) return;
+  try {
+    const res = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/style/select-reference`,
+      { method: "POST", body: { path: chosen } }
+    );
+    state.project.style_anchor = res.style_anchor;
+    state.selectedStyleHistoryPath = chosen;
+    if (res.style_sync) applyStyleSyncReport(res.style_sync);
+    else renderStyleAnchorSection();
+    showToast("Attached style reference image from project history.", "success");
+  } catch (err) {
+    showToast(`Could not attach style image: ${err.message}`, "error");
+  }
+}
+window.attachStyleRefFromHistory = attachStyleRefFromHistory;
+
+async function deleteStyleRefFromDisk(targetPath = "") {
+  const chosen = targetPath || document.getElementById("style-history-select")?.value || "";
+  if (!state.project || !chosen) return;
+  const fname = chosen.split("/").pop() || chosen;
+  if (
+    !confirm(
+      `Permanently delete style image "${fname}" from your hard drive?\n\nThis removes the file from disk and cannot be undone.`
+    )
+  ) {
+    return;
+  }
+  try {
+    const res = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/style/reference-file?path=${encodeURIComponent(chosen)}`,
+      { method: "DELETE" }
+    );
+    state.project.style_anchor = res.style_anchor;
+    if (state.selectedStyleHistoryPath === chosen) {
+      state.selectedStyleHistoryPath = "";
+    }
+    if (res.style_sync) applyStyleSyncReport(res.style_sync);
+    else renderStyleAnchorSection();
+    showToast(`Permanently deleted "${fname}" from hard drive.`, "info");
+  } catch (err) {
+    showToast(`Delete from HD failed: ${err.message}`, "error");
+  }
+}
+window.deleteStyleRefFromDisk = deleteStyleRefFromDisk;
+
 async function restyleCharacter(characterId, target = "both", silentToast = false) {
   if (!state.project) return;
   if (!state.aiReady) {
     showToast("Restyling requires Google Cloud connection.", "info");
     return;
   }
+  await flushPendingStyleFormIfDirty();
   const busyKey = `char:${characterId}`;
   state.busyKeys.add(busyKey);
   renderCharacterGrid();
@@ -431,6 +642,7 @@ async function restyleLocation(locationId, silentToast = false) {
     showToast("Restyling requires Google Cloud connection.", "info");
     return;
   }
+  await flushPendingStyleFormIfDirty();
   const busyKey = `loc:${locationId}`;
   state.busyKeys.add(busyKey);
   renderLocationGrid();
@@ -467,6 +679,7 @@ async function restyleSinglePanel(panelId, candidatePath = null, extraInstructio
     showToast("Restyling requires Google Cloud connection.", "info");
     return null;
   }
+  await flushPendingStyleFormIfDirty();
   const res = await apiFetch(
     `/api/projects/${encodeURIComponent(state.project.id)}/panels/${encodeURIComponent(panelId)}/restyle`,
     {
@@ -524,6 +737,7 @@ async function runBatchRestyleCascade(forceAll = false) {
         { method: "PUT", body: collectStyleFormPayload(false) }
       );
       state.project.style_anchor = savedStyle;
+      state.styleFormDirty = false;
       const hint = document.getElementById("style-save-hint");
       if (hint) hint.textContent = "";
     } catch (err) {
@@ -929,6 +1143,9 @@ async function selectProject(projectId) {
     window.currentProject = state.project;
     localStorage.setItem("comicforge_active_project_id", state.project.id);
     state.styleSync = null;
+    state.styleFormDirty = false;
+    const hintEl = document.getElementById("style-save-hint");
+    if (hintEl) hintEl.textContent = "";
     renderProjectSelector();
     renderWorkspaceVisibility();
     renderActiveProject();
@@ -950,6 +1167,9 @@ async function reloadSavedProject(askConfirmation = true) {
     const fresh = await apiFetch(`/api/projects/${encodeURIComponent(state.project.id)}`);
     state.project = fresh;
     window.currentProject = fresh;
+    state.styleFormDirty = false;
+    const hintEl = document.getElementById("style-save-hint");
+    if (hintEl) hintEl.textContent = "";
     renderProjectSelector();
     renderActiveProject();
     await fetchStyleSyncStatus();
@@ -1370,13 +1590,15 @@ function renderStyleAnchorSection() {
   const isLocked = Boolean(sa.is_locked);
   const isGenerating = state.busyKeys.has("style-gen");
 
-  document.getElementById("style-art-style").value = sa.art_style || "";
-  document.getElementById("style-color-palette").value = sa.color_palette || "";
-  document.getElementById("style-lighting-mood").value = sa.lighting_mood || "";
-  document.getElementById("style-line-weight").value = sa.line_weight || "medium_ink";
-  document.getElementById("style-shading-style").value = sa.shading_style || "cel_shaded";
-  document.getElementById("style-aspect-ratio").value = sa.aspect_ratio_default || "3:4";
-  document.getElementById("style-negative-prompt").value = sa.negative_prompt || "";
+  if (!state.styleFormDirty || isLocked) {
+    document.getElementById("style-art-style").value = sa.art_style || "";
+    document.getElementById("style-color-palette").value = sa.color_palette || "";
+    document.getElementById("style-lighting-mood").value = sa.lighting_mood || "";
+    document.getElementById("style-line-weight").value = sa.line_weight || "medium_ink";
+    document.getElementById("style-shading-style").value = sa.shading_style || "cel_shaded";
+    document.getElementById("style-aspect-ratio").value = sa.aspect_ratio_default || "3:4";
+    document.getElementById("style-negative-prompt").value = sa.negative_prompt || "";
+  }
 
   document.querySelectorAll(".style-input, .style-preset-btn").forEach((el) => {
     el.disabled = isLocked;
@@ -1413,12 +1635,77 @@ function renderStyleAnchorSection() {
   const refs = sa.reference_image_paths || [];
   document.getElementById("style-ref-count").textContent = `${refs.length} ref${refs.length === 1 ? "" : "s"}`;
 
+  const styleVersions = state.styleSync?.style_refs?.versions || [];
+  let styleHistBar = document.getElementById("style-refs-history-bar");
   const grid = document.getElementById("style-refs-grid");
+  if (grid && grid.parentNode && !styleHistBar) {
+    styleHistBar = document.createElement("div");
+    styleHistBar.id = "style-refs-history-bar";
+    styleHistBar.className = "mt-2.5";
+    grid.parentNode.insertBefore(styleHistBar, grid.nextSibling);
+  }
+
+  if (styleHistBar) {
+    if (!styleVersions.length) {
+      styleHistBar.innerHTML = "";
+      styleHistBar.classList.add("hidden");
+    } else {
+      styleHistBar.classList.remove("hidden");
+      const validSel = styleVersions.some((v) => v.path === state.selectedStyleHistoryPath)
+        ? state.selectedStyleHistoryPath
+        : styleVersions[styleVersions.length - 1].path;
+      state.selectedStyleHistoryPath = validSel;
+      const selObj = styleVersions.find((v) => v.path === validSel) || styleVersions[styleVersions.length - 1];
+      const alreadyAttached = refs.includes(selObj.path);
+
+      styleHistBar.innerHTML = `
+        <div class="rounded-xl bg-zinc-950/85 border border-zinc-800/90 p-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span class="text-[10px] font-mono uppercase tracking-wider text-zinc-400 px-1">Disk History (${styleVersions.length}):</span>
+          <select id="style-history-select"
+            onchange="window.onStyleHistorySelectChange(this.value)"
+            class="flex-1 min-w-[170px] rounded-lg bg-zinc-900 border border-zinc-800 px-2 py-1 text-[11px] text-zinc-200 focus:outline-none focus:border-amber-500">
+            ${styleVersions
+              .map(
+                (v) =>
+                  `<option value="${escapeHtml(v.path)}" style="background-color:#18181b;color:#f4f4f5;" ${
+                    v.path === validSel ? "selected" : ""
+                  }>${escapeHtml(formatVersionOptionLabel(v, styleVersions.length))}</option>`
+              )
+              .join("")}
+          </select>
+          <button type="button"
+            onclick="window.openLightbox('${escapeHtml(selObj.path)}', 'Style Reference Disk Version #${selObj.index}')"
+            title="Preview selected style image"
+            class="rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-700 px-2 py-1 transition">
+            &#x2922;
+          </button>
+          ${
+            !alreadyAttached
+              ? `<button type="button"
+                   onclick="window.attachStyleRefFromHistory('${escapeHtml(selObj.path)}')"
+                   ${isLocked ? "disabled" : ""}
+                   title="Re-attach this style image from disk"
+                   class="rounded-lg bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-zinc-950 border border-amber-500/40 disabled:opacity-40 px-2.5 py-1 font-bold transition">
+                   + Attach
+                 </button>`
+              : ""
+          }
+          <button type="button"
+            onclick="window.deleteStyleRefFromDisk('${escapeHtml(selObj.path)}')"
+            title="Permanently delete this style image file from your hard drive"
+            class="rounded-lg bg-rose-950/70 hover:bg-rose-600 text-rose-200 hover:text-white border border-rose-700/60 px-2 py-1 font-semibold transition">
+            &#x1F5D1; HD
+          </button>
+        </div>
+      `;
+    }
+  }
+
   if (!refs.length) {
     grid.innerHTML = `
       <div class="col-span-2 rounded-xl border border-dashed border-zinc-800 bg-studio-900/50 p-6 flex flex-col items-center justify-center text-center">
         <p class="text-xs text-zinc-500">No style reference images attached yet.</p>
-        <p class="text-[11px] text-zinc-600 mt-1">Upload an example frame or click "Generate Sample".</p>
+        <p class="text-[11px] text-zinc-600 mt-1">Upload an example frame, click "Generate Sample", or re-attach from Disk History below.</p>
       </div>
     `;
     return;
@@ -1431,15 +1718,22 @@ function renderStyleAnchorSection() {
         <img src="${escapeHtml(path)}" alt="Style Ref ${idx + 1}"
           onclick="window.openLightbox('${escapeHtml(path)}', 'Global Style Reference #${idx + 1}')"
           class="w-full h-full object-cover cursor-zoom-in group-hover:scale-[1.02] transition" />
-        ${
-          !isLocked
-            ? `<button type="button" onclick="window.removeStyleRef('${escapeHtml(path)}')"
-                title="Detach reference"
-                class="absolute top-1.5 right-1.5 w-6 h-6 rounded-md bg-black/75 hover:bg-rose-600 text-zinc-200 text-xs flex items-center justify-center opacity-0 group-hover:opacity-100 transition">
-                &#x2715;
-              </button>`
-            : ""
-        }
+        <div class="absolute top-1.5 right-1.5 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition">
+          ${
+            !isLocked
+              ? `<button type="button" onclick="window.removeStyleRef('${escapeHtml(path)}')"
+                  title="Detach reference (keeps file on disk)"
+                  class="w-6 h-6 rounded-md bg-black/80 hover:bg-zinc-700 text-zinc-200 text-xs flex items-center justify-center transition">
+                  &#x2715;
+                </button>`
+              : ""
+          }
+          <button type="button" onclick="window.deleteStyleRefFromDisk('${escapeHtml(path)}')"
+            title="Permanently delete image file from hard drive"
+            class="w-6 h-6 rounded-md bg-rose-950/90 hover:bg-rose-600 text-rose-200 hover:text-white text-xs flex items-center justify-center transition">
+            &#x1F5D1;
+          </button>
+        </div>
       </div>
     `
     )
@@ -1469,13 +1763,20 @@ async function removeStyleRef(path) {
       { method: "DELETE" }
     );
     state.project.style_anchor = updated;
+    await fetchStyleSyncStatus();
     renderStyleAnchorSection();
-    showToast("Removed style reference image.", "info");
+    showToast("Detached style reference (still available in Disk History).", "info");
   } catch (err) {
     showToast(err.message, "error");
   }
 }
 window.removeStyleRef = removeStyleRef;
+
+function onStyleHistorySelectChange(val) {
+  state.selectedStyleHistoryPath = val || "";
+  renderStyleAnchorSection();
+}
+window.onStyleHistorySelectChange = onStyleHistorySelectChange;
 
 // ---------------------------------------------------------------------------
 // 1B. Character Cast & 4-View Turnaround ("Soul ID") Grid
@@ -1507,6 +1808,60 @@ function renderCharacterGrid() {
       const viewMode = state.charViewMode[char.id] || "turnaround";
       const activeImage =
         viewMode === "expressions" ? char.expression_sheet_path : char.turnaround_image_path;
+      const charSyncRec = (state.styleSync?.characters || []).find((sc) => sc.id === char.id);
+      const charVersions =
+        (viewMode === "expressions"
+          ? charSyncRec?.expression_versions
+          : charSyncRec?.turnaround_versions) || [];
+      const charActiveIdx = charVersions.findIndex((v) => v.is_active);
+      const canCharPrev = charVersions.length > 0 && (charActiveIdx > 0 || (charActiveIdx === -1 && charVersions.length > 0));
+      const canCharNext = charActiveIdx >= 0 && charActiveIdx < charVersions.length - 1;
+      const charDeleteTarget = activeImage || (charVersions.length ? charVersions[charVersions.length - 1].path : "");
+
+      const charVersionBarHtml = charVersions.length > 0
+        ? `<div class="px-4 py-2 bg-zinc-950/90 border-b border-zinc-800/80 flex items-center gap-1.5 text-[11px]">
+             <button type="button"
+               onclick="window.stepCharacterSheetVersion('${escapeHtml(char.id)}', '${viewMode}', -1)"
+               ${!canCharPrev || isBusy || state.batchRestyling ? "disabled" : ""}
+               title="Previous / Undo (${viewMode})"
+               class="rounded-md bg-zinc-900 hover:bg-zinc-800 disabled:opacity-35 disabled:pointer-events-none text-zinc-200 border border-zinc-800 px-2 py-1 font-bold transition">
+               &#x25C0;
+             </button>
+             <select
+               onchange="window.selectCharacterSheetVersion('${escapeHtml(char.id)}', '${viewMode}', this.value)"
+               ${isBusy || state.batchRestyling ? "disabled" : ""}
+               title="Ordered list of created ${viewMode} sheets on disk (#1 oldest to #${charVersions.length} newest)"
+               class="flex-1 min-w-0 rounded-md bg-zinc-900 border border-zinc-800 px-2 py-1 text-[11px] text-zinc-200 focus:outline-none focus:border-amber-500">
+               ${!activeImage ? `<option value="" selected style="background-color:#18181b;color:#a1a1aa;">-- Select saved sheet on disk (${charVersions.length}) --</option>` : ""}
+               ${charVersions
+                 .map(
+                   (v) =>
+                     `<option value="${escapeHtml(v.path)}" style="background-color:#18181b;color:#f4f4f5;" ${
+                       v.is_active ? "selected" : ""
+                     }>${escapeHtml(formatVersionOptionLabel(v, charVersions.length))}</option>`
+                 )
+                 .join("")}
+             </select>
+             <button type="button"
+               onclick="window.stepCharacterSheetVersion('${escapeHtml(char.id)}', '${viewMode}', 1)"
+               ${!canCharNext || isBusy || state.batchRestyling ? "disabled" : ""}
+               title="Next / Redo (${viewMode})"
+               class="rounded-md bg-zinc-900 hover:bg-zinc-800 disabled:opacity-35 disabled:pointer-events-none text-zinc-200 border border-zinc-800 px-2 py-1 font-bold transition">
+               &#x25B6;
+             </button>
+             ${
+               charDeleteTarget
+                 ? `<button type="button"
+                      onclick="window.deleteCharacterSheetFromDisk('${escapeHtml(char.id)}', '${viewMode}', '${escapeHtml(charDeleteTarget)}')"
+                      ${isBusy || state.batchRestyling ? "disabled" : ""}
+                      title="Permanently delete this image file from your hard drive"
+                      class="rounded-md bg-rose-950/75 hover:bg-rose-600 disabled:opacity-35 text-rose-200 hover:text-white border border-rose-700/60 px-2 py-1 font-semibold transition whitespace-nowrap">
+                      &#x1F5D1; HD
+                    </button>`
+                 : ""
+             }
+           </div>`
+        : "";
 
       const lockBadge = char.is_locked
         ? `<span class="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-700/80">
@@ -1599,6 +1954,8 @@ function renderCharacterGrid() {
             }
           </div>
 
+          ${charVersionBarHtml}
+
           <div class="p-5 space-y-3 text-xs">
             <div>
               <span class="uppercase tracking-wider text-[10px] font-bold text-zinc-500 block mb-0.5">Immutable Physical Traits</span>
@@ -1642,6 +1999,7 @@ function renderCharacterGrid() {
                    </button>`
                 : ""
             }
+
 
             <button type="button"
               onclick="window.openEditModal('character', '${escapeHtml(char.id)}')"
@@ -1690,6 +2048,7 @@ window.setCharViewMode = setCharViewMode;
 
 async function generateCharacterTurnaround(characterId, extraInstructions = "") {
   if (!state.project) return;
+  await flushPendingStyleFormIfDirty();
   const busyKey = `char:${characterId}`;
   state.busyKeys.add(busyKey);
   state.charViewMode[characterId] = "turnaround";
@@ -1701,6 +2060,7 @@ async function generateCharacterTurnaround(characterId, extraInstructions = "") 
       { method: "POST", body: { extra_instructions: extraInstructions } }
     );
     replaceCharacterInState(updated);
+    await fetchStyleSyncStatus();
     notifyListeners();
     showToast(`Generated 4-view turnaround sheet for ${updated.name}!`, "success");
   } catch (err) {
@@ -1714,6 +2074,7 @@ window.generateCharacterTurnaround = generateCharacterTurnaround;
 
 async function generateCharacterExpressions(characterId, extraInstructions = "") {
   if (!state.project) return;
+  await flushPendingStyleFormIfDirty();
   const busyKey = `char:${characterId}`;
   state.busyKeys.add(busyKey);
   state.charViewMode[characterId] = "expressions";
@@ -1725,6 +2086,7 @@ async function generateCharacterExpressions(characterId, extraInstructions = "")
       { method: "POST", body: { extra_instructions: extraInstructions } }
     );
     replaceCharacterInState(updated);
+    await fetchStyleSyncStatus();
     notifyListeners();
     showToast(`Generated expression sheet for ${updated.name}!`, "success");
   } catch (err) {
@@ -1752,6 +2114,7 @@ async function uploadCharacterSheet(characterId, inputEl) {
     );
     state.charViewMode[characterId] = "turnaround";
     replaceCharacterInState(updated);
+    await fetchStyleSyncStatus();
     notifyListeners();
     showToast(`Uploaded turnaround sheet for ${updated.name}.`, "success");
   } catch (err) {
@@ -1850,6 +2213,57 @@ function renderLocationGrid() {
   grid.innerHTML = locs
     .map((loc) => {
       const isBusy = state.busyKeys.has(`loc:${loc.id}`);
+      const locSyncRec = (state.styleSync?.locations || []).find((sl) => sl.id === loc.id);
+      const locVersions = locSyncRec?.reference_versions || [];
+      const locActiveIdx = locVersions.findIndex((v) => v.is_active);
+      const canLocPrev = locVersions.length > 0 && (locActiveIdx > 0 || (locActiveIdx === -1 && locVersions.length > 0));
+      const canLocNext = locActiveIdx >= 0 && locActiveIdx < locVersions.length - 1;
+      const locDeleteTarget = loc.reference_image_path || (locVersions.length ? locVersions[locVersions.length - 1].path : "");
+
+      const locVersionBarHtml = locVersions.length > 0
+        ? `<div class="px-3 py-2 bg-zinc-950/90 border-b border-zinc-800/80 flex items-center gap-1 text-[11px]">
+             <button type="button"
+               onclick="window.stepLocationSheetVersion('${escapeHtml(loc.id)}', -1)"
+               ${!canLocPrev || isBusy || state.batchRestyling ? "disabled" : ""}
+               title="Previous / Undo location sheet"
+               class="rounded-md bg-zinc-900 hover:bg-zinc-800 disabled:opacity-35 disabled:pointer-events-none text-zinc-200 border border-zinc-800 px-1.5 py-1 font-bold transition">
+               &#x25C0;
+             </button>
+             <select
+               onchange="window.selectLocationSheetVersion('${escapeHtml(loc.id)}', this.value)"
+               ${isBusy || state.batchRestyling ? "disabled" : ""}
+               title="Ordered list of created sheets on disk (#1 oldest to #${locVersions.length} newest)"
+               class="flex-1 min-w-0 rounded-md bg-zinc-900 border border-zinc-800 px-1.5 py-1 text-[11px] text-zinc-200 focus:outline-none focus:border-amber-500">
+               ${!loc.reference_image_path ? `<option value="" selected style="background-color:#18181b;color:#a1a1aa;">-- Select saved sheet (${locVersions.length}) --</option>` : ""}
+               ${locVersions
+                 .map(
+                   (v) =>
+                     `<option value="${escapeHtml(v.path)}" style="background-color:#18181b;color:#f4f4f5;" ${
+                       v.is_active ? "selected" : ""
+                     }>${escapeHtml(formatVersionOptionLabel(v, locVersions.length))}</option>`
+                 )
+                 .join("")}
+             </select>
+             <button type="button"
+               onclick="window.stepLocationSheetVersion('${escapeHtml(loc.id)}', 1)"
+               ${!canLocNext || isBusy || state.batchRestyling ? "disabled" : ""}
+               title="Next / Redo location sheet"
+               class="rounded-md bg-zinc-900 hover:bg-zinc-800 disabled:opacity-35 disabled:pointer-events-none text-zinc-200 border border-zinc-800 px-1.5 py-1 font-bold transition">
+               &#x25B6;
+             </button>
+             ${
+               locDeleteTarget
+                 ? `<button type="button"
+                      onclick="window.deleteLocationSheetFromDisk('${escapeHtml(loc.id)}', '${escapeHtml(locDeleteTarget)}')"
+                      ${isBusy || state.batchRestyling ? "disabled" : ""}
+                      title="Permanently delete this image file from your hard drive"
+                      class="rounded-md bg-rose-950/75 hover:bg-rose-600 disabled:opacity-35 text-rose-200 hover:text-white border border-rose-700/60 px-1.5 py-1 font-semibold transition whitespace-nowrap">
+                      &#x1F5D1; HD
+                    </button>`
+                 : ""
+             }
+           </div>`
+        : "";
       return `
       <article class="bg-studio-900 border ${
         loc.is_locked ? "border-emerald-800/60" : "border-zinc-800"
@@ -1905,6 +2319,8 @@ function renderLocationGrid() {
             }
           </div>
 
+          ${locVersionBarHtml}
+
           <div class="p-4 text-xs">
             <span class="uppercase tracking-wider text-[10px] font-bold text-zinc-500 block mb-0.5">Setting &amp; Architecture</span>
             <p class="text-zinc-300 leading-relaxed line-clamp-3">${escapeHtml(loc.description || "No description")}</p>
@@ -1931,6 +2347,7 @@ function renderLocationGrid() {
                    </button>`
                 : ""
             }
+
             <button type="button"
               onclick="window.openEditModal('location', '${escapeHtml(loc.id)}')"
               ${loc.is_locked || isBusy ? "disabled" : ""}
@@ -1970,6 +2387,7 @@ function renderLocationGrid() {
 
 async function generateLocationReference(locationId, extraInstructions = "") {
   if (!state.project) return;
+  await flushPendingStyleFormIfDirty();
   const busyKey = `loc:${locationId}`;
   state.busyKeys.add(busyKey);
   renderLocationGrid();
@@ -1980,6 +2398,7 @@ async function generateLocationReference(locationId, extraInstructions = "") {
       { method: "POST", body: { extra_instructions: extraInstructions } }
     );
     replaceLocationInState(updated);
+    await fetchStyleSyncStatus();
     notifyListeners();
     showToast(`Generated location sheet for ${updated.name}!`, "success");
   } catch (err) {
@@ -2006,6 +2425,7 @@ async function uploadLocationSheet(locationId, inputEl) {
       { method: "POST", body: formData }
     );
     replaceLocationInState(updated);
+    await fetchStyleSyncStatus();
     notifyListeners();
     showToast(`Uploaded reference for ${updated.name}.`, "success");
   } catch (err) {
@@ -2545,8 +2965,23 @@ document.addEventListener("DOMContentLoaded", async () => {
       );
       document.getElementById("style-lighting-mood").value = preset.lighting_mood;
       document.getElementById("style-negative-prompt").value = preset.negative_prompt;
-      document.getElementById("style-save-hint").textContent = "Preset loaded — click Save Style Settings.";
+      state.styleFormDirty = true;
+      document.getElementById("style-save-hint").textContent =
+        "Preset loaded — click Save Style Settings (or click any Generate / Restyle button to auto-save).";
     });
+  });
+
+  document.querySelectorAll(".style-input").forEach((inp) => {
+    const markDirty = () => {
+      if (!state.project || state.project.style_anchor?.is_locked) return;
+      state.styleFormDirty = true;
+      const hint = document.getElementById("style-save-hint");
+      if (hint && !hint.textContent) {
+        hint.textContent = "Unsaved style edits — click Save Style Settings.";
+      }
+    };
+    inp.addEventListener("input", markDirty);
+    inp.addEventListener("change", markDirty);
   });
 
   document.getElementById("style-form").addEventListener("submit", async (e) => {
@@ -2558,6 +2993,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         { method: "PUT", body: collectStyleFormPayload() }
       );
       state.project.style_anchor = updated;
+      state.styleFormDirty = false;
       document.getElementById("style-save-hint").textContent = "";
       await fetchStyleSyncStatus();
       renderStyleAnchorSection();
@@ -2586,7 +3022,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         { method: "PUT", body: payload }
       );
       state.project.style_anchor = updated;
+      state.styleFormDirty = false;
       document.getElementById("style-save-hint").textContent = "";
+      await fetchStyleSyncStatus();
       renderProjectBanner();
       renderStyleAnchorSection();
       showToast(
@@ -2608,6 +3046,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         { method: "POST", body: formData }
       );
       state.project.style_anchor = updated;
+      await fetchStyleSyncStatus();
       renderStyleAnchorSection();
       showToast("Uploaded style reference anchor.", "success");
     } catch (err) {
@@ -2628,6 +3067,8 @@ document.addEventListener("DOMContentLoaded", async () => {
         { method: "PUT", body: collectStyleFormPayload(false) }
       );
       state.project.style_anchor = savedStyle;
+      state.styleFormDirty = false;
+      document.getElementById("style-save-hint").textContent = "";
 
       const customPrompt = document.getElementById("style-sample-prompt").value.trim();
       const body = customPrompt ? { subject_prompt: customPrompt } : {};
@@ -2636,6 +3077,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         { method: "POST", body }
       );
       state.project.style_anchor = updated;
+      await fetchStyleSyncStatus();
       showToast("Generated visual style anchor sample!", "success");
     } catch (err) {
       showToast(`Style generation failed: ${err.message}`, "error");

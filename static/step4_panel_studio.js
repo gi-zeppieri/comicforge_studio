@@ -887,6 +887,81 @@
     `;
   }
 
+  function buildPanelDiskVersionBarHtml(panel, activeCandPath, isAnyBusy) {
+    const esc = cf().escapeHtml;
+    const pSync = (cf().getStyleSync?.()?.panels || []).find((sp) => sp.id === panel.id);
+    const versions = pSync?.versions || [];
+    if (!versions.length) return "";
+
+    const currentPath = activeCandPath || panel.approved_image_path || "";
+    const curIdx = versions.findIndex((v) => v.path === currentPath);
+    const canPrev = versions.length > 0 && (curIdx > 0 || (curIdx === -1 && versions.length > 0));
+    const canNext = curIdx >= 0 && curIdx < versions.length - 1;
+    const deleteTarget = currentPath || versions[versions.length - 1].path;
+
+    return `
+      <div class="mb-2.5 rounded-xl bg-zinc-950/90 border border-zinc-800/90 px-3 py-2 flex flex-wrap sm:flex-nowrap items-center gap-1.5 text-[11px]">
+        <span class="text-[10px] font-mono uppercase tracking-wider text-zinc-400 shrink-0">Disk Takes (${versions.length}):</span>
+        <button type="button"
+          data-ps-action="step-panel-version"
+          data-panel="${esc(panel.id)}"
+          data-delta="-1"
+          ${!canPrev || isAnyBusy ? "disabled" : ""}
+          title="Previous / Undo take in creation order"
+          class="rounded-md bg-zinc-900 hover:bg-zinc-800 disabled:opacity-35 disabled:pointer-events-none text-zinc-200 border border-zinc-800 px-2 py-1 font-bold transition">
+          &#x25C0;
+        </button>
+        <select
+          data-ps-version-select="${esc(panel.id)}"
+          ${isAnyBusy ? "disabled" : ""}
+          title="Chronological list of all created takes on disk for Panel ${panel.page_number}.${panel.panel_order}"
+          class="flex-1 min-w-[160px] rounded-md bg-zinc-900 border border-zinc-800 px-2 py-1 text-[11px] text-zinc-200 focus:outline-none focus:border-amber-500">
+          ${!currentPath ? `<option value="" selected style="background-color:#18181b;color:#a1a1aa;">-- Select take on disk to restore (${versions.length}) --</option>` : ""}
+          ${versions
+            .map((v) => {
+              const attached = (panel.candidates || []).includes(v.path);
+              const approved = panel.approved_image_path === v.path;
+              const styleTag = v.in_current_style === false ? " [Old Style]" : "";
+              const statusTag = approved
+                ? " ★ Approved"
+                : !attached
+                ? " (Detached on HD)"
+                : v.path === currentPath
+                ? " • Viewing"
+                : "";
+              const label = `#${v.index}/${versions.length} • ${v.kind} (${v.created_label})${styleTag}${statusTag}`;
+              return `<option value="${esc(v.path)}" style="background-color:#18181b;color:#f4f4f5;" ${
+                v.path === currentPath ? "selected" : ""
+              }>${esc(label)}</option>`;
+            })
+            .join("")}
+        </select>
+        <button type="button"
+          data-ps-action="step-panel-version"
+          data-panel="${esc(panel.id)}"
+          data-delta="1"
+          ${!canNext || isAnyBusy ? "disabled" : ""}
+          title="Next / Redo take in creation order"
+          class="rounded-md bg-zinc-900 hover:bg-zinc-800 disabled:opacity-35 disabled:pointer-events-none text-zinc-200 border border-zinc-800 px-2 py-1 font-bold transition">
+          &#x25B6;
+        </button>
+        ${
+          deleteTarget
+            ? `<button type="button"
+                 data-ps-action="delete-candidate-disk"
+                 data-panel="${esc(panel.id)}"
+                 data-cand-path="${esc(deleteTarget)}"
+                 ${isAnyBusy ? "disabled" : ""}
+                 title="Permanently delete selected take PNG from your hard drive"
+                 class="rounded-md bg-rose-950/75 hover:bg-rose-600 disabled:opacity-35 text-rose-200 hover:text-white border border-rose-700/60 px-2 py-1 font-semibold transition whitespace-nowrap">
+                 &#x1F5D1; HD
+               </button>`
+            : ""
+        }
+      </div>
+    `;
+  }
+
   function renderCandidateGalleryHtml(
     panel,
     candidates,
@@ -898,10 +973,13 @@
     activeImageCount
   ) {
     const esc = cf().escapeHtml;
+    const diskVersionBarHtml = buildPanelDiskVersionBarHtml(panel, activeCandPath, isAnyBusy);
 
     if (candidates.length === 0) {
       return `
-        <div class="relative flex-1 min-h-[260px] rounded-2xl border border-dashed border-zinc-800 bg-zinc-950/70 flex flex-col items-center justify-center p-8 text-center">
+        <div>
+          ${diskVersionBarHtml}
+          <div class="relative flex-1 min-h-[260px] rounded-2xl border border-dashed border-zinc-800 bg-zinc-950/70 flex flex-col items-center justify-center p-8 text-center">
           ${
             isGenerating
               ? `<div class="space-y-3">
@@ -927,6 +1005,7 @@
                    </p>
                  </div>`
           }
+          </div>
         </div>
       `;
     }
@@ -1038,8 +1117,18 @@
                 data-panel="${esc(panel.id)}"
                 data-cand-path="${esc(candPath)}"
                 ${isAnyBusy ? "disabled" : ""}
-                title="Discard Take #${idx + 1}"
-                class="rounded-lg bg-zinc-950 hover:bg-rose-950 text-zinc-500 hover:text-rose-300 border border-zinc-800 px-2 py-1.5 text-xs transition disabled:opacity-40 disabled:pointer-events-none">
+                title="Hide Take #${idx + 1} from gallery (keeps PNG file in Disk Takes)"
+                class="rounded-lg bg-zinc-950 hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 border border-zinc-800 px-2 py-1.5 text-xs transition disabled:opacity-40 disabled:pointer-events-none">
+                &#x2715;
+              </button>
+
+              <button type="button"
+                data-ps-action="delete-candidate-disk"
+                data-panel="${esc(panel.id)}"
+                data-cand-path="${esc(candPath)}"
+                ${isAnyBusy ? "disabled" : ""}
+                title="Permanently delete Take #${idx + 1} PNG file from your hard drive"
+                class="rounded-lg bg-rose-950/70 hover:bg-rose-600 text-rose-200 hover:text-white border border-rose-800/70 px-2 py-1.5 text-xs transition disabled:opacity-40 disabled:pointer-events-none">
                 &#x1F5D1;
               </button>
             </div>
@@ -1068,6 +1157,7 @@
           </span>
           <span class="text-[11px] text-zinc-500">Click any take to inspect QA or 1-click Approve</span>
         </div>
+        ${diskVersionBarHtml}
         ${busyBanner}
         <div class="grid ${gridColsCls} gap-3.5">
           ${tilesHtml}
@@ -1487,6 +1577,7 @@
         psState.focusedCandidate.set(panelId, cands[cands.length - 1]);
       }
       cf().updatePanel(updatedPanel);
+      if (cf().refreshStyleSync) cf().refreshStyleSync();
 
       const newQa = updatedPanel.qa_report;
       if (newQa && newQa.passed) {
@@ -1546,10 +1637,90 @@
         psState.focusedCandidate.delete(panelId);
       }
       cf().updatePanel(updatedPanel);
+      if (cf().refreshStyleSync) await cf().refreshStyleSync();
       refreshSinglePanelCardInDom(panelId);
-      cf().showToast("Removed candidate variation.", "info");
+      cf().showToast("Hidden from gallery (file still available in Disk Takes dropdown).", "info");
     } catch (err) {
-      cf().showToast(`Failed to remove candidate: ${err.message}`, "error");
+      cf().showToast(`Failed to hide candidate: ${err.message}`, "error");
+    }
+  }
+
+  async function handleSelectPanelVersion(panelId, targetPath) {
+    const project = cf().getProject();
+    if (!project || !targetPath) return;
+    const panel = (project.panels || []).find((p) => p.id === panelId);
+    if (!panel) return;
+
+    try {
+      // Ensure the selected file on disk is attached to panel.candidates (re-attaches if previously hidden)
+      if (!(panel.candidates || []).includes(targetPath)) {
+        const res = await cf().apiFetch(
+          `/api/projects/${encodeURIComponent(project.id)}/panels/${encodeURIComponent(panelId)}/select-take`,
+          { method: "POST", body: { path: targetPath, approve: !panel.approved_image_path } }
+        );
+        cf().updatePanel(res.panel);
+        if (res.style_sync && cf().applyStyleSync) {
+          cf().applyStyleSync(res.style_sync);
+        }
+      } else if (panel.approved_image_path && panel.approved_image_path !== targetPath) {
+        // Focus the chosen take immediately (and user can 1-click Approve or step through takes)
+        psState.focusedCandidate.set(panelId, targetPath);
+        refreshSinglePanelCardInDom(panelId);
+        return;
+      }
+      psState.focusedCandidate.set(panelId, targetPath);
+      refreshSinglePanelCardInDom(panelId);
+    } catch (err) {
+      cf().showToast(`Failed to select take: ${err.message}`, "error");
+    }
+  }
+
+  async function handleStepPanelVersion(panelId, delta) {
+    const project = cf().getProject();
+    const panel = (project?.panels || []).find((p) => p.id === panelId);
+    if (!panel) return;
+    const pSync = (cf().getStyleSync?.()?.panels || []).find((sp) => sp.id === panelId);
+    const versions = pSync?.versions || [];
+    if (!versions.length) return;
+
+    const curPath = getActiveCandidatePath(panel) || "";
+    const curIdx = versions.findIndex((v) => v.path === curPath);
+    let nextIdx = curIdx >= 0 ? curIdx + delta : versions.length - 1;
+    nextIdx = Math.max(0, Math.min(versions.length - 1, nextIdx));
+    if (nextIdx === curIdx) return;
+    await handleSelectPanelVersion(panelId, versions[nextIdx].path);
+  }
+
+  async function handleDeleteCandidateFromDisk(panelId, candidatePath) {
+    const project = cf().getProject();
+    if (!project || !candidatePath) return;
+    const fname = candidatePath.split("/").pop() || candidatePath;
+    if (
+      !confirm(
+        `Permanently delete "${fname}" from your hard drive?\n\nThis deletes the PNG (and any extracted cutout layers for this take) from disk and cannot be undone.`
+      )
+    ) {
+      return;
+    }
+
+    try {
+      const res = await cf().apiFetch(
+        `/api/projects/${encodeURIComponent(project.id)}/panels/${encodeURIComponent(panelId)}/candidate-file?path=${encodeURIComponent(candidatePath)}`,
+        { method: "DELETE" }
+      );
+      if (psState.focusedCandidate.get(panelId) === candidatePath) {
+        psState.focusedCandidate.delete(panelId);
+      }
+      cf().updatePanel(res.panel);
+      if (res.style_sync && cf().applyStyleSync) {
+        cf().applyStyleSync(res.style_sync);
+      } else if (cf().refreshStyleSync) {
+        await cf().refreshStyleSync();
+      }
+      refreshSinglePanelCardInDom(panelId);
+      cf().showToast(`Permanently deleted "${fname}" from hard drive.`, "info");
+    } catch (err) {
+      cf().showToast(`Delete from HD failed: ${err.message}`, "error");
     }
   }
 
@@ -1722,6 +1893,14 @@
           case "delete-candidate":
             handleDeleteCandidate(panelId, candPath);
             break;
+          case "delete-candidate-disk":
+            handleDeleteCandidateFromDisk(panelId, candPath);
+            break;
+          case "step-panel-version": {
+            const delta = parseInt(actionEl.getAttribute("data-delta") || "-1", 10);
+            handleStepPanelVersion(panelId, delta);
+            break;
+          }
         }
       });
 
@@ -1731,6 +1910,14 @@
         if (target.matches("[data-ps-action='toggle-chain']")) {
           const panelId = target.getAttribute("data-panel");
           handleUpdateStudioSettings(panelId, { chain_continuity: Boolean(target.checked) });
+          return;
+        }
+
+        if (target.matches("[data-ps-version-select]")) {
+          const panelId = target.getAttribute("data-ps-version-select");
+          if (panelId && target.value) {
+            handleSelectPanelVersion(panelId, target.value);
+          }
           return;
         }
 

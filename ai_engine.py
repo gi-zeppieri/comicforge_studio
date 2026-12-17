@@ -759,8 +759,10 @@ class AIEngine:
         extra_instructions: str = "",
     ) -> bytes:
         """
-        Convert an existing comic asset (turnaround, expression sheet, location, or panel) into
-        a new StyleAnchor medium while locking Image 1's exact pose, camera framing, and layout.
+        Strict Single-Image 1:1 In-Place Artistic Style Conversion.
+        Intentionally sends ONLY `base_image` as the visual input (ignoring scenic style_reference_images
+        and multi-body turnaround sheets) so Gemini never fuses foreign buildings, backgrounds, or poses
+        from secondary reference images into `base_image`.
         """
         if not style_prompt_block or not style_prompt_block.strip():
             raise ValueError("style_prompt_block must be a non-empty string.")
@@ -770,87 +772,39 @@ class AIEngine:
             self._inspect_dimensions_and_ratio, base_bytes
         )
 
+        # CRITICAL: Pass ONLY the single source image to keep gemini-3.1-flash-image in strict
+        # 1:1 image-editing / style-transfer mode with zero multi-image scene contamination.
         contents: list[Any] = [types.Part.from_bytes(data=base_bytes, mime_type=base_mime)]
 
-        seen_refs: set[str] = {base_image.strip()}
-        clean_style_refs: list[str] = []
-        for ref in style_reference_images or []:
-            r = (ref or "").strip()
-            if r and r not in seen_refs:
-                seen_refs.add(r)
-                clean_style_refs.append(r)
-
-        clean_id_refs: list[str] = []
-        for ref in identity_reference_images or []:
-            r = (ref or "").strip()
-            if r and r not in seen_refs:
-                seen_refs.add(r)
-                clean_id_refs.append(r)
-
-        if clean_style_refs:
-            style_parts = await asyncio.gather(
-                *(self._load_image_part(r) for r in clean_style_refs)
-            )
-            contents.extend(style_parts)
-
-        if clean_id_refs:
-            id_parts = await asyncio.gather(
-                *(self._load_image_part(r) for r in clean_id_refs)
-            )
-            contents.extend(id_parts)
-
-        role_lines: list[str] = [
-            "- Image 1 is the STRUCTURE, POSE & COMPOSITION MASTER (use it ONLY for spatial geometry, camera framing, poses, expressions, and layout; DO NOT copy its old rendering medium or old color palette)."
-        ]
-        next_idx = 2
-        if clean_style_refs:
-            end_s = next_idx + len(clean_style_refs) - 1
-            s_label = (
-                f"Image {next_idx}"
-                if len(clean_style_refs) == 1
-                else f"Images {next_idx} through {end_s}"
-            )
-            role_lines.append(
-                f"- {s_label}: TARGET ARTISTIC STYLE & MEDIUM ANCHOR — adopt this exact linework medium, stroke texture, shading technique, and palette."
-            )
-            next_idx = end_s + 1
-
-        if clean_id_refs:
-            end_i = next_idx + len(clean_id_refs) - 1
-            i_label = (
-                f"Image {next_idx}"
-                if len(clean_id_refs) == 1
-                else f"Images {next_idx} through {end_i}"
-            )
-            role_lines.append(
-                f"- {i_label}: RESTYLED CHARACTER & LOCATION CONTINUITY REFERENCE(S) already rendered in the target style — match character likeness, outfit details, and environment motifs while keeping Image 1's exact pose and framing."
-            )
-
-        context_block = f"\nASSET TYPE & SCENE CONTEXT:\n{asset_context.strip()}\n" if asset_context.strip() else ""
+        context_block = (
+            f"\nSUBJECT & LAYOUT LOCK RULES:\n{asset_context.strip()}\n"
+            if asset_context.strip()
+            else ""
+        )
         extra_block = (
-            f"\nADDITIONAL RESTYLE NOTES:\n{extra_instructions.strip()}\n"
+            f"\nADDITIONAL ART DIRECTION:\n{extra_instructions.strip()}\n"
             if extra_instructions.strip()
             else ""
         )
 
         instruction = (
-            "TASK: Perform a 1:1 Pose-Locked & Composition-Locked Artistic Style Conversion of Image 1 "
-            "(as if masterfully re-drawing and re-rendering Image 1 over a lightbox in the new artistic medium).\n\n"
-            "ATTACHED IMAGE ROLES:\n"
-            + "\n".join(role_lines)
-            + "\n\n"
+            "Edit the attached image IN-PLACE by converting ONLY its artistic rendering medium, linework texture, "
+            "shading technique, and color palette to match the TARGET STYLE SPECIFICATION below.\n\n"
             "=== TARGET STYLE SPECIFICATION (APPLY 100%) ===\n"
             f"{style_prompt_block.strip()}\n"
             f"{context_block}"
             f"{extra_block}\n"
-            "=== STRICT CONVERSION RULES ===\n"
-            "1. LOCK GEOMETRY & POSES (1:1 REGISTRATION): Keep the exact camera angle, perspective lines, character placement, "
-            "body posture, hand/limb positions, head tilt, gaze direction, facial expression, clothing folds, and background architecture from Image 1.\n"
-            "2. REPLACE MEDIUM & PALETTE COMPLETELY: Completely discard Image 1's old rendering style, old color fills, old ink weight, "
-            "and old lighting tint. Re-render every line, surface, shadow, and background strictly in the TARGET STYLE SPECIFICATION above "
-            "(for example, if converting to monochrome pencil or graphite lineart on white paper, remove 100% of old color fills and heavy black ink shadows; "
-            "if converting from rough pencil sketch to full color ink, render complete crisp inking, shading, and colors).\n"
-            "3. CLEAN COMIC HYGIENE: Strictly NO text, NO speech bubbles, NO captions, NO view labels, NO watermarks, and NO added panel borders."
+            "=== NON-NEGOTIABLE 1:1 STRUCTURE & ANTI-HALLUCINATION RULES ===\n"
+            "1. PIXEL-LOCKED POSES & LAYOUT: Keep the EXACT subjects, exact number of figures, exact body poses, "
+            "limb positions, head angles, facial expressions, camera framing, and spatial layout of the attached image.\n"
+            "2. ZERO ADDED SCENERY OR EXTRA CHARACTERS: If the attached image has a plain white or studio-gray background "
+            "(such as a character turnaround sheet or expression grid), keep the background 100% PLAIN, EMPTY, AND SOLID — "
+            "NEVER add buildings, cathedrals, landscapes, props, or action scenes. Never add or remove characters.\n"
+            "3. COMPLETE MEDIUM CONVERSION: Replace 100% of the old rendering medium with the TARGET STYLE SPECIFICATION above "
+            "(if converting from pencil/graphite to color watercolor or ink, apply full harmonious color washes/fills and linework "
+            "directly onto the existing figures; if converting from color to monochrome pencil/graphite/manga, strip all old color "
+            "fills and render strictly in the specified monochrome medium).\n"
+            "4. CLEAN OUTPUT: Strictly NO text, NO labels, NO speech bubbles, NO captions, and NO watermarks."
         )
 
         contents.append(types.Part.from_text(text=instruction))

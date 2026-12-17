@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime
 import hashlib
 import io
 import json
@@ -171,6 +172,26 @@ class PanelRestyleRequest(BaseModel):
     candidate_path: str | None = Field(default=None)
     auto_approve: bool = Field(default=True)
     extra_instructions: str = Field(default="", max_length=1500)
+
+
+class CharacterSheetSelectRequest(BaseModel):
+    """Payload for selecting any existing turnaround/expression image version on disk."""
+
+    path: str = Field(..., min_length=3, max_length=600)
+    view: str = Field(default="turnaround", pattern="^(turnaround|expressions)$")
+
+
+class AssetPathSelectRequest(BaseModel):
+    """Payload for selecting/attaching an existing location or style reference image on disk."""
+
+    path: str = Field(..., min_length=3, max_length=600)
+
+
+class PanelTakeSelectRequest(BaseModel):
+    """Payload for selecting/restoring an existing panel candidate image on disk."""
+
+    path: str = Field(..., min_length=3, max_length=600)
+    approve: bool = Field(default=False)
 
 
 class LocationCreateRequest(BaseModel):
@@ -436,6 +457,212 @@ def _synced_style_refs(
     return [p for p in valid if fp_map.get(p, current_fp) == current_fp]
 
 
+def _is_monochrome_target_style(style_anchor: StyleAnchor) -> bool:
+    """Return True when the target StyleAnchor specifies a monochrome/pencil/graphite/B&W medium."""
+    if str(style_anchor.shading_style or "").strip().lower() == "screentone_bw":
+        return True
+    combined = f"{style_anchor.art_style} {style_anchor.color_palette}".lower()
+    mono_markers = (
+        "monochrome",
+        "black-and-white",
+        "black and white",
+        "uncolored",
+        "zero color",
+        "non-photo blue",
+        "graphite gray",
+        "graphite pencil lineart",
+        "grayscale",
+    )
+    return any(m in combined for m in mono_markers)
+
+
+_ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def _resolve_project_image_strict(project_id: str, raw_web_path: str) -> tuple[Path, str]:
+    """
+    Validate and resolve a `/workspace/{project_id}/...` image path strictly inside the
+    project's workspace directory. Returns `(resolved_filesystem_path, canonical_web_path)`.
+    """
+    cleaned = (raw_web_path or "").strip()
+    if not cleaned:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Image path is empty.")
+
+    proj_dir = (WORKSPACE_DIR / project_id).resolve()
+    if cleaned.startswith("/workspace/"):
+        rel_ws = cleaned.removeprefix("/workspace/")
+        candidate = (WORKSPACE_DIR / rel_ws).resolve()
+    elif cleaned.startswith("workspace/"):
+        rel_ws = cleaned.removeprefix("workspace/")
+        candidate = (WORKSPACE_DIR / rel_ws).resolve()
+    else:
+        candidate = (proj_dir / cleaned.lstrip("/")).resolve()
+
+    try:
+        rel_inside_proj = candidate.relative_to(proj_dir)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Path '{raw_web_path}' does not belong to project '{project_id}'.",
+        ) from exc
+
+    if candidate.suffix.lower() not in _ALLOWED_IMAGE_SUFFIXES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Refusing operation on non-image file '{candidate.name}'.",
+        )
+
+    canonical_web = f"/workspace/{project_id}/{rel_inside_proj.as_posix()}"
+    return candidate, canonical_web
+
+
+def _classify_asset_kind(filename: str) -> str:
+    lower = filename.lower()
+    if "_restyle_" in lower:
+        return "Restyled"
+    if "_inpaint_" in lower:
+        return "Inpainted"
+    if "_autofix_" in lower:
+        return "Auto-Fixed"
+    if lower.startswith("style_ref_"):
+        return "Uploaded"
+    return "Generated"
+
+
+def _scan_ordered_asset_versions(
+    project_id: str,
+    category: str,
+    prefixes: tuple[str, ...] = (),
+    substring_match: str | None = None,
+    explicit_paths: list[str | None] | None = None,
+    active_paths: set[str] | None = None,
+    fp_map: dict[str, str] | None = None,
+    current_fp: str = "",
+) -> list[dict[str, Any]]:
+    """
+    Scan `workspace/{project_id}/{category}` (plus any explicit/history paths) and return
+    a chronologically ordered list (#1 oldest -> #N newest) of created image files on disk.
+    """
+    proj_dir = (WORKSPACE_DIR / project_id).resolve()
+    folder = (proj_dir / category).resolve()
+    active_set = {p.strip() for p in (active_paths or set()) if p and p.strip()}
+    fps = fp_map or {}
+
+    found_by_web: dict[str, tuple[float, Path]] = {}
+
+    if folder.is_dir():
+        for f in folder.iterdir():
+            if not f.is_file() or f.suffix.lower() not in _ALLOWED_IMAGE_SUFFIXES:
+                continue
+            lower_name = f.name.lower()
+            if lower_name.endswith(("_fg.png", "_bg.png", "_mask.png")):
+                continue
+            matched = False
+            if prefixes and any(f.name.startswith(pref) for pref in prefixes):
+                matched = True
+            elif substring_match and substring_match in f.name:
+                matched = True
+            if not matched:
+                continue
+            try:
+                mtime = f.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            web_p = f"/workspace/{project_id}/{category}/{f.name}"
+            found_by_web[web_p] = (mtime, f)
+
+    for raw_p in explicit_paths or []:
+        if not raw_p or not raw_p.strip():
+            continue
+        try:
+            f_path, canonical_web = _resolve_project_image_strict(project_id, raw_p)
+        except HTTPException:
+            continue
+        if canonical_web not in found_by_web and f_path.is_file():
+            try:
+                mtime = f_path.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            found_by_web[canonical_web] = (mtime, f_path)
+
+    sorted_items = sorted(
+        found_by_web.items(),
+        key=lambda kv: (round(kv[1][0], 3), kv[1][1].name),
+    )
+
+    versions: list[dict[str, Any]] = []
+    for idx, (web_p, (mtime, f_path)) in enumerate(sorted_items, start=1):
+        created_label = (
+            datetime.fromtimestamp(mtime).strftime("%b %d, %H:%M:%S")
+            if mtime > 0
+            else "Unknown time"
+        )
+        in_sync = (fps.get(web_p, current_fp) == current_fp) if current_fp else True
+        versions.append(
+            {
+                "index": idx,
+                "path": web_p,
+                "filename": f_path.name,
+                "kind": _classify_asset_kind(f_path.name),
+                "created_label": created_label,
+                "in_current_style": in_sync,
+                "is_active": web_p in active_set,
+            }
+        )
+    return versions
+
+
+def _push_asset_history(project: Project, key: str, old_path: str | None) -> None:
+    """Record a known image path for an asset in style_sync.json so custom filenames remain tracked."""
+    if not old_path or not old_path.strip():
+        return
+    ledger = _load_or_init_style_ledger(project)
+    hist = ledger.setdefault("asset_history", {})
+    stack: list[str] = list(hist.get(key) or [])
+    cleaned = old_path.strip()
+    if cleaned not in stack:
+        stack.append(cleaned)
+    hist[key] = stack[-30:]
+    _write_style_ledger(project.id, ledger)
+
+
+def _purge_path_from_style_ledger(project: Project, web_path: str) -> dict[str, Any]:
+    """Remove a deleted image's fingerprint and history entries from style_sync.json."""
+    ledger = _load_or_init_style_ledger(project)
+    cleaned = (web_path or "").strip()
+    fp_map = ledger.get("image_fingerprints")
+    if isinstance(fp_map, dict):
+        fp_map.pop(cleaned, None)
+    hist = ledger.get("asset_history")
+    if isinstance(hist, dict):
+        for k, v in list(hist.items()):
+            if isinstance(v, list):
+                hist[k] = [p for p in v if p != cleaned]
+    _write_style_ledger(project.id, ledger)
+    return ledger
+
+
+def _pick_neighbor_version_after_delete(
+    versions_before: list[dict[str, Any]],
+    deleted_web_path: str,
+) -> str | None:
+    """When the active version is deleted from disk, select the closest surviving version (preferring previous, else next)."""
+    remaining = [v["path"] for v in versions_before if v["path"] != deleted_web_path]
+    if not remaining:
+        return None
+    del_indices = [i for i, v in enumerate(versions_before) if v["path"] == deleted_web_path]
+    if not del_indices:
+        return remaining[-1]
+    idx = del_indices[0]
+    if idx > 0 and (idx - 1) < len(versions_before):
+        prev_candidate = versions_before[idx - 1]["path"]
+        if prev_candidate in remaining:
+            return prev_candidate
+    if idx < len(remaining):
+        return remaining[idx]
+    return remaining[-1]
+
+
 def _save_panel_image_safe(
     storage: StorageManager,
     project_id: str,
@@ -470,8 +697,19 @@ def _build_style_sync_report(
             return False
         return fp_map.get(path.strip(), current_fp) != current_fp
 
+    asset_hist: dict[str, list[str]] = active_ledger.get("asset_history") or {}
+
     style_paths = [p for p in (project.style_anchor.reference_image_paths or []) if p]
     stale_style_paths = [p for p in style_paths if is_stale(p)]
+    style_versions = _scan_ordered_asset_versions(
+        project_id=project.id,
+        category="exports",
+        prefixes=("style_anchor_", "style_ref_"),
+        explicit_paths=list(style_paths) + list(asset_hist.get("style_refs") or []),
+        active_paths=set(style_paths),
+        fp_map=fp_map,
+        current_fp=current_fp,
+    )
 
     char_items: list[dict[str, Any]] = []
     char_total_assets = 0
@@ -492,6 +730,25 @@ def _build_style_sync_report(
             if expr_stale:
                 char_stale_assets += 1
 
+        turn_versions = _scan_ordered_asset_versions(
+            project_id=project.id,
+            category="cast",
+            prefixes=(f"{ch.id}_turnaround_",),
+            explicit_paths=[ch.turnaround_image_path] + list(asset_hist.get(f"char_turn:{ch.id}") or []),
+            active_paths={ch.turnaround_image_path} if ch.turnaround_image_path else set(),
+            fp_map=fp_map,
+            current_fp=current_fp,
+        )
+        expr_versions = _scan_ordered_asset_versions(
+            project_id=project.id,
+            category="cast",
+            prefixes=(f"{ch.id}_expressions_",),
+            explicit_paths=[expr_path] + list(asset_hist.get(f"char_expr:{ch.id}") or []),
+            active_paths={expr_path} if expr_path else set(),
+            fp_map=fp_map,
+            current_fp=current_fp,
+        )
+
         char_items.append(
             {
                 "id": ch.id,
@@ -500,9 +757,11 @@ def _build_style_sync_report(
                 "has_turnaround": has_turn,
                 "turnaround_path": ch.turnaround_image_path,
                 "turnaround_out_of_sync": turn_stale,
+                "turnaround_versions": turn_versions,
                 "has_expressions": has_expr,
                 "expression_path": expr_path,
                 "expressions_out_of_sync": expr_stale,
+                "expression_versions": expr_versions,
                 "any_out_of_sync": bool(turn_stale or expr_stale),
             }
         )
@@ -517,6 +776,15 @@ def _build_style_sync_report(
             loc_total_assets += 1
             if ref_stale:
                 loc_stale_assets += 1
+        loc_versions = _scan_ordered_asset_versions(
+            project_id=project.id,
+            category="locations",
+            prefixes=(f"{loc.id}_ref_",),
+            explicit_paths=[loc.reference_image_path] + list(asset_hist.get(f"loc_ref:{loc.id}") or []),
+            active_paths={loc.reference_image_path} if loc.reference_image_path else set(),
+            fp_map=fp_map,
+            current_fp=current_fp,
+        )
         loc_items.append(
             {
                 "id": loc.id,
@@ -525,6 +793,7 @@ def _build_style_sync_report(
                 "has_reference": has_ref,
                 "reference_path": loc.reference_image_path,
                 "reference_out_of_sync": ref_stale,
+                "reference_versions": loc_versions,
             }
         )
 
@@ -545,6 +814,16 @@ def _build_style_sync_report(
             if active_stale:
                 panel_stale_assets += 1
         cand_sync = {c: (not is_stale(c)) for c in cands if c}
+        panel_versions = _scan_ordered_asset_versions(
+            project_id=project.id,
+            category="panels",
+            prefixes=(f"{pn.id}_",),
+            substring_match=pn.id,
+            explicit_paths=cands + [pn.approved_image_path] + list(asset_hist.get(f"panel:{pn.id}") or []),
+            active_paths={active_img} if active_img else set(),
+            fp_map=fp_map,
+            current_fp=current_fp,
+        )
         panel_items.append(
             {
                 "id": pn.id,
@@ -554,6 +833,7 @@ def _build_style_sync_report(
                 "is_approved": bool(pn.approved_image_path),
                 "out_of_sync": active_stale,
                 "candidate_in_sync": cand_sync,
+                "versions": panel_versions,
             }
         )
 
@@ -579,6 +859,7 @@ def _build_style_sync_report(
         "style_refs": {
             "paths": style_paths,
             "out_of_sync_paths": stale_style_paths,
+            "versions": style_versions,
         },
         "characters": char_items,
         "locations": loc_items,
@@ -848,7 +1129,7 @@ def _copy_project_assets_sync(
 
     if clone_mode == "full":
         for entry in src_dir.iterdir():
-            if entry.name == "project.json" or entry.name.endswith(".lock"):
+            if entry.name in {"project.json", "style_sync.json"} or entry.name.endswith(".lock"):
                 continue
             target = dst_dir / entry.name
             if entry.is_dir():
@@ -1171,6 +1452,7 @@ async def remove_style_reference(
             detail="Global Style Anchor is locked. Unlock it before removing reference images.",
         )
 
+    _push_asset_history(project, "style_refs", path)
     project.style_anchor.reference_image_paths = [
         p for p in project.style_anchor.reference_image_paths if p != path
     ]
@@ -1337,6 +1619,7 @@ async def generate_character_turnaround(
         image_bytes=image_bytes,
         filename=f"{character_id}_turnaround_{uuid4().hex[:8]}.png",
     )
+    _push_asset_history(latest_project, f"char_turn:{character_id}", latest_char.turnaround_image_path)
     latest_char.turnaround_image_path = web_path
     storage.save_project(latest_project)
     _stamp_project_images(latest_project, [web_path])
@@ -1390,6 +1673,7 @@ async def generate_character_expressions(
         image_bytes=image_bytes,
         filename=f"{character_id}_expressions_{uuid4().hex[:8]}.png",
     )
+    _push_asset_history(latest_project, f"char_expr:{character_id}", latest_char.expression_sheet_path)
     latest_char.expression_sheet_path = web_path
     storage.save_project(latest_project)
     _stamp_project_images(latest_project, [web_path])
@@ -1423,6 +1707,7 @@ async def upload_character_turnaround(
         image_bytes=png_bytes,
         filename=f"{character_id}_turnaround_{uuid4().hex[:8]}.png",
     )
+    _push_asset_history(project, f"char_turn:{character_id}", character.turnaround_image_path)
     character.turnaround_image_path = web_path
     storage.save_project(project)
     _stamp_project_images(project, [web_path])
@@ -1576,6 +1861,7 @@ async def generate_location_reference(
         image_bytes=image_bytes,
         filename=f"{location_id}_ref_{uuid4().hex[:8]}.png",
     )
+    _push_asset_history(latest_project, f"loc_ref:{location_id}", latest_loc.reference_image_path)
     latest_loc.reference_image_path = web_path
     storage.save_project(latest_project)
     _stamp_project_images(latest_project, [web_path])
@@ -1609,6 +1895,7 @@ async def upload_location_reference(
         image_bytes=png_bytes,
         filename=f"{location_id}_ref_{uuid4().hex[:8]}.png",
     )
+    _push_asset_history(project, f"loc_ref:{location_id}", location.reference_image_path)
     location.reference_image_path = web_path
     storage.save_project(project)
     _stamp_project_images(project, [web_path])
@@ -1831,19 +2118,25 @@ async def restyle_character_sheets(
     new_expr_path: str | None = None
     stamped: list[str] = []
 
+    is_mono = _is_monochrome_target_style(project.style_anchor)
+    trait_cue = (
+        ""
+        if is_mono
+        else f" Character traits & wardrobe colors to render in the target palette: {character.immutable_traits}. Outfit: {character.default_outfit}."
+    )
+
     if has_turn and req.target in {"both", "turnaround"}:
         turn_context = (
-            f"4-view Character Turnaround Model Sheet for '{character.name}' "
-            "(front, 3/4, side profile, back aligned horizontally on a clean plain studio/paper background). "
-            f"Immutable traits: {character.immutable_traits or 'match Image 1'}. "
-            f"Outfit: {character.default_outfit or 'match Image 1'}. "
-            "Keep the exact 4 poses, proportions, facial structure, and costume geometry from Image 1."
+            f"4-View Orthographic Character Turnaround Model Sheet for '{character.name}' "
+            "(4 full-body standing figures arranged left-to-right: Front, 3/4, Side Profile, Back). "
+            "CRITICAL: Keep the exact 4 standing turnaround figures in their exact positions on a 100% PLAIN, EMPTY, "
+            "SOLID neutral white/light-gray paper background — ZERO background buildings, ZERO scenery, ZERO action poses."
+            f"{trait_cue}"
         )
         turn_bytes = await ai_engine.restyle_image(
             base_image=character.turnaround_image_path,
             style_prompt_block=project.style_anchor.to_prompt_block(),
             asset_context=turn_context,
-            style_reference_images=style_refs,
             extra_instructions=req.extra_instructions,
         )
         new_turn_path = storage.save_image(
@@ -1855,22 +2148,16 @@ async def restyle_character_sheets(
         stamped.append(new_turn_path)
 
     if has_expr and req.target in {"both", "expressions"}:
-        id_refs: list[str] = []
-        if new_turn_path:
-            id_refs.append(new_turn_path)
-        elif has_turn and (ledger.get("image_fingerprints") or {}).get(character.turnaround_image_path) == current_fp:
-            id_refs.append(character.turnaround_image_path)
-
         expr_context = (
-            f"6-headshot Character Expression Reference Sheet (3x2 grid) for '{character.name}' on a clean plain background. "
-            "Keep the exact 6 facial expressions, head angles, and grid positions from Image 1."
+            f"6-Headshot Character Expression Reference Sheet (3x2 grid) for '{character.name}'. "
+            "CRITICAL: Keep the exact 6 headshots in their 3x2 grid positions on a 100% PLAIN, EMPTY, SOLID background "
+            "with ZERO background scenery."
+            f"{trait_cue}"
         )
         expr_bytes = await ai_engine.restyle_image(
             base_image=expr_path,
             style_prompt_block=project.style_anchor.to_prompt_block(),
             asset_context=expr_context,
-            style_reference_images=style_refs,
-            identity_reference_images=id_refs,
             extra_instructions=req.extra_instructions,
         )
         new_expr_path = storage.save_image(
@@ -1884,8 +2171,10 @@ async def restyle_character_sheets(
     latest_project = storage.load_project(project_id)
     latest_char = _find_character(latest_project, character_id)
     if new_turn_path:
+        _push_asset_history(latest_project, f"char_turn:{character_id}", latest_char.turnaround_image_path)
         latest_char.turnaround_image_path = new_turn_path
     if new_expr_path:
+        _push_asset_history(latest_project, f"char_expr:{character_id}", latest_char.expression_sheet_path)
         latest_char.expression_sheet_path = new_expr_path
     storage.save_project(latest_project)
     updated_ledger = _stamp_project_images(latest_project, stamped, current_fp)
@@ -1893,6 +2182,87 @@ async def restyle_character_sheets(
         "character": latest_char.model_dump(mode="json"),
         "style_sync": _build_style_sync_report(latest_project, updated_ledger),
         "rate_limit": ai_engine.get_rate_limit_status(),
+    }
+
+
+@app.post("/api/projects/{project_id}/characters/{character_id}/select-sheet", tags=["style-restyle"])
+async def select_character_sheet_version(
+    project_id: str,
+    character_id: str,
+    payload: CharacterSheetSelectRequest,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+) -> dict[str, Any]:
+    """Switch a character's active turnaround or expression sheet to any created image version on disk."""
+    project = storage.load_project(project_id)
+    character = _find_character(project, character_id)
+    f_path, canonical_web = _resolve_project_image_strict(project.id, payload.path)
+    if not f_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selected image file was not found on disk.")
+
+    is_expr = payload.view == "expressions"
+    if is_expr:
+        _push_asset_history(project, f"char_expr:{character_id}", getattr(character, "expression_sheet_path", None))
+        character.expression_sheet_path = canonical_web
+    else:
+        _push_asset_history(project, f"char_turn:{character_id}", character.turnaround_image_path)
+        character.turnaround_image_path = canonical_web
+
+    storage.save_project(project)
+    report = _build_style_sync_report(project)
+    report["rate_limit"] = ai_engine.get_rate_limit_status()
+    return {
+        "character": character.model_dump(mode="json"),
+        "selected_path": canonical_web,
+        "style_sync": report,
+    }
+
+
+@app.delete("/api/projects/{project_id}/characters/{character_id}/sheet-file", tags=["style-restyle"])
+async def delete_character_sheet_from_disk(
+    project_id: str,
+    character_id: str,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+    path: str = Query(..., description="Web path of the character sheet PNG to permanently remove from disk."),
+    view: str = Query(default="turnaround", pattern="^(turnaround|expressions)$"),
+) -> dict[str, Any]:
+    """Permanently delete a character turnaround/expression image file from the hard drive."""
+    project = storage.load_project(project_id)
+    character = _find_character(project, character_id)
+    f_path, canonical_web = _resolve_project_image_strict(project.id, path)
+
+    ledger_before = _load_or_init_style_ledger(project)
+    asset_hist = ledger_before.get("asset_history") or {}
+    is_expr = view == "expressions"
+    cur_active = getattr(character, "expression_sheet_path", None) if is_expr else character.turnaround_image_path
+    versions_before = _scan_ordered_asset_versions(
+        project_id=project.id,
+        category="cast",
+        prefixes=(f"{character_id}_expressions_",) if is_expr else (f"{character_id}_turnaround_",),
+        explicit_paths=[cur_active] + list(asset_hist.get(f"{'char_expr' if is_expr else 'char_turn'}:{character_id}") or []),
+        active_paths={cur_active} if cur_active else set(),
+    )
+
+    if f_path.is_file():
+        f_path.unlink(missing_ok=True)
+
+    _purge_path_from_style_ledger(project, canonical_web)
+
+    if cur_active and cur_active.strip() == canonical_web:
+        next_active = _pick_neighbor_version_after_delete(versions_before, canonical_web)
+        if is_expr:
+            character.expression_sheet_path = next_active
+        else:
+            character.turnaround_image_path = next_active
+        storage.save_project(project)
+
+    report = _build_style_sync_report(project)
+    report["rate_limit"] = ai_engine.get_rate_limit_status()
+    return {
+        "character": character.model_dump(mode="json"),
+        "deleted_path": canonical_web,
+        "style_sync": report,
     }
 
 
@@ -1927,7 +2297,6 @@ async def restyle_location_sheet(
         base_image=location.reference_image_path,
         style_prompt_block=project.style_anchor.to_prompt_block(),
         asset_context=loc_context,
-        style_reference_images=style_refs,
         extra_instructions=extra,
     )
 
@@ -1939,6 +2308,7 @@ async def restyle_location_sheet(
         image_bytes=img_bytes,
         filename=f"{location_id}_ref_restyle_{uuid4().hex[:8]}.png",
     )
+    _push_asset_history(latest_project, f"loc_ref:{location_id}", latest_loc.reference_image_path)
     latest_loc.reference_image_path = new_web
     storage.save_project(latest_project)
     updated_ledger = _stamp_project_images(latest_project, [new_web], current_fp)
@@ -1946,6 +2316,131 @@ async def restyle_location_sheet(
         "location": latest_loc.model_dump(mode="json"),
         "style_sync": _build_style_sync_report(latest_project, updated_ledger),
         "rate_limit": ai_engine.get_rate_limit_status(),
+    }
+
+
+@app.post("/api/projects/{project_id}/locations/{location_id}/select-sheet", tags=["style-restyle"])
+async def select_location_sheet_version(
+    project_id: str,
+    location_id: str,
+    payload: AssetPathSelectRequest,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+) -> dict[str, Any]:
+    """Switch a location's active reference sheet to any created image version on disk."""
+    project = storage.load_project(project_id)
+    location = _find_location(project, location_id)
+    f_path, canonical_web = _resolve_project_image_strict(project.id, payload.path)
+    if not f_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selected image file was not found on disk.")
+
+    _push_asset_history(project, f"loc_ref:{location_id}", location.reference_image_path)
+    location.reference_image_path = canonical_web
+    storage.save_project(project)
+    report = _build_style_sync_report(project)
+    report["rate_limit"] = ai_engine.get_rate_limit_status()
+    return {
+        "location": location.model_dump(mode="json"),
+        "selected_path": canonical_web,
+        "style_sync": report,
+    }
+
+
+@app.delete("/api/projects/{project_id}/locations/{location_id}/sheet-file", tags=["style-restyle"])
+async def delete_location_sheet_from_disk(
+    project_id: str,
+    location_id: str,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+    path: str = Query(..., description="Web path of the location sheet PNG to permanently remove from disk."),
+) -> dict[str, Any]:
+    """Permanently delete a location reference image file from the hard drive."""
+    project = storage.load_project(project_id)
+    location = _find_location(project, location_id)
+    f_path, canonical_web = _resolve_project_image_strict(project.id, path)
+
+    ledger_before = _load_or_init_style_ledger(project)
+    asset_hist = ledger_before.get("asset_history") or {}
+    cur_active = location.reference_image_path
+    versions_before = _scan_ordered_asset_versions(
+        project_id=project.id,
+        category="locations",
+        prefixes=(f"{location_id}_ref_",),
+        explicit_paths=[cur_active] + list(asset_hist.get(f"loc_ref:{location_id}") or []),
+        active_paths={cur_active} if cur_active else set(),
+    )
+
+    if f_path.is_file():
+        f_path.unlink(missing_ok=True)
+
+    _purge_path_from_style_ledger(project, canonical_web)
+
+    if cur_active and cur_active.strip() == canonical_web:
+        location.reference_image_path = _pick_neighbor_version_after_delete(versions_before, canonical_web)
+        storage.save_project(project)
+
+    report = _build_style_sync_report(project)
+    report["rate_limit"] = ai_engine.get_rate_limit_status()
+    return {
+        "location": location.model_dump(mode="json"),
+        "deleted_path": canonical_web,
+        "style_sync": report,
+    }
+
+
+@app.post("/api/projects/{project_id}/style/select-reference", tags=["style-restyle"])
+async def select_or_attach_style_reference(
+    project_id: str,
+    payload: AssetPathSelectRequest,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+) -> dict[str, Any]:
+    """Re-attach a created style reference image from disk to project.style_anchor.reference_image_paths."""
+    project = storage.load_project(project_id)
+    f_path, canonical_web = _resolve_project_image_strict(project.id, payload.path)
+    if not f_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selected style image was not found on disk.")
+
+    if canonical_web not in project.style_anchor.reference_image_paths:
+        project.style_anchor.reference_image_paths.append(canonical_web)
+        storage.save_project(project)
+
+    report = _build_style_sync_report(project)
+    report["rate_limit"] = ai_engine.get_rate_limit_status()
+    return {
+        "style_anchor": project.style_anchor.model_dump(mode="json"),
+        "selected_path": canonical_web,
+        "style_sync": report,
+    }
+
+
+@app.delete("/api/projects/{project_id}/style/reference-file", tags=["style-restyle"])
+async def delete_style_reference_from_disk(
+    project_id: str,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+    path: str = Query(..., description="Web path of the style reference image to permanently remove from disk."),
+) -> dict[str, Any]:
+    """Detach (if attached) and permanently delete a Global Style Reference image file from the hard drive."""
+    project = storage.load_project(project_id)
+    f_path, canonical_web = _resolve_project_image_strict(project.id, path)
+
+    if canonical_web in (project.style_anchor.reference_image_paths or []):
+        project.style_anchor.reference_image_paths = [
+            p for p in project.style_anchor.reference_image_paths if p != canonical_web
+        ]
+        storage.save_project(project)
+
+    if f_path.is_file():
+        f_path.unlink(missing_ok=True)
+    _purge_path_from_style_ledger(project, canonical_web)
+
+    report = _build_style_sync_report(project)
+    report["rate_limit"] = ai_engine.get_rate_limit_status()
+    return {
+        "style_anchor": project.style_anchor.model_dump(mode="json"),
+        "deleted_path": canonical_web,
+        "style_sync": report,
     }
 
 
@@ -1988,45 +2483,37 @@ async def restyle_panel_take(
     fp_map: dict[str, str] = ledger.get("image_fingerprints") or {}
     style_refs = _synced_style_refs(storage, project, ledger)
 
-    synced_id_refs: list[str] = []
+    is_mono = _is_monochrome_target_style(project.style_anchor)
     chars_by_id = {c.id: c for c in (project.characters or [])}
-    cast_names: list[str] = []
+    cast_cues: list[str] = []
     for cid in panel.character_ids or []:
         ch = chars_by_id.get(cid)
         if not ch:
             continue
-        cast_names.append(ch.name)
-        if ch.turnaround_image_path and fp_map.get(ch.turnaround_image_path, current_fp) == current_fp:
-            try:
-                storage.resolve_asset_path(ch.turnaround_image_path)
-                synced_id_refs.append(ch.turnaround_image_path)
-            except (FileNotFoundError, InvalidPathError):
-                pass
+        if is_mono:
+            cast_cues.append(ch.name)
+        else:
+            cue = f"{ch.name} ({(ch.immutable_traits or '')[:140]}; {(ch.default_outfit or '')[:140]})"
+            cast_cues.append(cue)
 
-    if panel.location_id:
+    loc_cue = ""
+    if panel.location_id and not is_mono:
         loc = next((l for l in (project.locations or []) if l.id == panel.location_id), None)
-        if loc and loc.reference_image_path and fp_map.get(loc.reference_image_path, current_fp) == current_fp:
-            try:
-                storage.resolve_asset_path(loc.reference_image_path)
-                synced_id_refs.append(loc.reference_image_path)
-            except (FileNotFoundError, InvalidPathError):
-                pass
+        if loc:
+            loc_cue = f" Environment: {loc.name} ({(loc.description or '')[:160]})."
 
-    cast_line = f" Characters in frame: {', '.join(cast_names)}." if cast_names else ""
+    cast_line = f" Characters in frame: {'; '.join(cast_cues)}." if cast_cues else ""
     panel_context = (
         f"Sequential comic book story panel (Page {panel.page_number}, Panel {panel.panel_order}, "
-        f"camera angle: {panel.camera_angle}).{cast_line} "
-        f"Staging description: {(panel.visual_prompt or '').strip()[:500]} "
-        "CRITICAL: Lock exact character positions, poses, facial expressions, and camera framing to Image 1 "
-        "so existing page speech bubble placements and pointer tails remain aligned."
+        f"camera angle: {panel.camera_angle}).{cast_line}{loc_cue} "
+        "CRITICAL: Keep the EXACT composition, character placement, poses, facial expressions, and camera framing "
+        "of the attached panel image so existing speech bubble placements and pointer tails stay aligned."
     )
 
     img_bytes = await ai_engine.restyle_image(
         base_image=source_path,
         style_prompt_block=project.style_anchor.to_prompt_block(),
         asset_context=panel_context,
-        style_reference_images=style_refs,
-        identity_reference_images=synced_id_refs,
         extra_instructions=req.extra_instructions,
     )
 
@@ -2059,6 +2546,114 @@ async def restyle_panel_take(
         "new_candidate_path": new_web,
         "style_sync": _build_style_sync_report(latest_project, updated_ledger),
         "rate_limit": ai_engine.get_rate_limit_status(),
+    }
+
+
+@app.post("/api/projects/{project_id}/panels/{panel_id}/select-take", tags=["style-restyle"])
+async def select_or_restore_panel_take(
+    project_id: str,
+    panel_id: str,
+    payload: PanelTakeSelectRequest,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+) -> dict[str, Any]:
+    """Ensure an existing panel take on disk is attached in panel.candidates and optionally approved."""
+    project = storage.load_project(project_id)
+    panel = next((p for p in (project.panels or []) if p.id == panel_id), None)
+    if panel is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Panel '{panel_id}' not found.")
+
+    f_path, canonical_web = _resolve_project_image_strict(project.id, payload.path)
+    if not f_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selected panel image was not found on disk.")
+
+    if panel.candidates is None:
+        panel.candidates = []
+    changed = False
+    if canonical_web not in panel.candidates:
+        panel.candidates.append(canonical_web)
+        changed = True
+    if payload.approve and panel.approved_image_path != canonical_web:
+        panel.approved_image_path = canonical_web
+        for pg in project.pages or []:
+            for slot in getattr(pg, "slots", None) or []:
+                if getattr(slot, "panel_id", None) == panel_id and getattr(slot, "image_path", None):
+                    slot.image_path = None
+        changed = True
+    if changed:
+        storage.save_project(project)
+
+    report = _build_style_sync_report(project)
+    report["rate_limit"] = ai_engine.get_rate_limit_status()
+    return {
+        "panel": panel.model_dump(mode="json"),
+        "selected_path": canonical_web,
+        "style_sync": report,
+    }
+
+
+@app.delete("/api/projects/{project_id}/panels/{panel_id}/candidate-file", tags=["style-restyle"])
+async def delete_panel_candidate_from_disk(
+    project_id: str,
+    panel_id: str,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+    path: str = Query(..., description="Web path of the panel candidate PNG to permanently delete from disk."),
+) -> dict[str, Any]:
+    """Remove a panel candidate take from project state AND permanently delete its PNG file from the hard drive."""
+    project = storage.load_project(project_id)
+    panel = next((p for p in (project.panels or []) if p.id == panel_id), None)
+    if panel is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Panel '{panel_id}' not found.")
+
+    f_path, canonical_web = _resolve_project_image_strict(project.id, path)
+
+    if panel.candidates:
+        panel.candidates = [c for c in panel.candidates if c != canonical_web]
+
+    cand_qa = getattr(panel, "candidate_qa", None)
+    if isinstance(cand_qa, dict):
+        cand_qa.pop(canonical_web, None)
+
+    qa_rep = getattr(panel, "qa_report", None)
+    if qa_rep is not None:
+        checked_p = qa_rep.get("checked_image_path") if isinstance(qa_rep, dict) else getattr(qa_rep, "checked_image_path", None)
+        if checked_p == canonical_web:
+            panel.qa_report = None
+
+    cutouts = getattr(panel, "layer_cutouts", None)
+    if isinstance(cutouts, dict) and canonical_web in cutouts:
+        rec = cutouts.pop(canonical_web, None)
+        if rec is not None:
+            fg_p = rec.get("foreground_image_path") if isinstance(rec, dict) else getattr(rec, "foreground_image_path", None)
+            bg_p = rec.get("background_image_path") if isinstance(rec, dict) else getattr(rec, "background_image_path", None)
+            for deriv in (fg_p, bg_p):
+                if deriv:
+                    try:
+                        df_path, _ = _resolve_project_image_strict(project.id, deriv)
+                        if df_path.is_file():
+                            df_path.unlink(missing_ok=True)
+                    except HTTPException:
+                        pass
+
+    if panel.approved_image_path == canonical_web:
+        panel.approved_image_path = panel.candidates[-1] if panel.candidates else None
+        for pg in project.pages or []:
+            for slot in getattr(pg, "slots", None) or []:
+                if getattr(slot, "image_path", None) == canonical_web:
+                    slot.image_path = None
+
+    if f_path.is_file():
+        f_path.unlink(missing_ok=True)
+    _purge_path_from_style_ledger(project, canonical_web)
+    storage.save_project(project)
+
+    report = _build_style_sync_report(project)
+    report["rate_limit"] = ai_engine.get_rate_limit_status()
+    return {
+        "panel": panel.model_dump(mode="json"),
+        "deleted_path": canonical_web,
+        "style_sync": report,
     }
 
 
