@@ -63,6 +63,15 @@ const STYLE_PRESETS = {
     fallback_shading_style: "crosshatching",
     lighting_mood: "Even flat white paper illumination, open unshaded forms with zero dark spot-blacks or gradients",
     negative_prompt: "color, painted, heavy black ink, spot blacks, heavy crosshatching, dark background, photorealistic, 3d render, gradients, screentones, speech bubbles, text labels, watermark"
+  },
+  pencil_draft: {
+    art_style: "Authentic comic book penciller tight draft sketch on Bristol drawing paper ready to be inked manually, expressive varied-pressure 2H and 2B graphite pencil linework over faint non-photo blue underdrawing construction lines, anatomical roughs and light perspective guidelines visible, directional hand-drawn pencil hatching and soft graphite tonal modeling on foreground figures with lighter loose sketchy background lines",
+    color_palette: "Uncolored graphite gray tones (#2E2E32 to #8A8A92) with subtle faint non-photo blue construction lines (#7CB9E8) on clean off-white drawing paper (#F6F6F3), zero black India ink fills and zero color",
+    line_weight: "sketchy_graphite",
+    shading_style: "crosshatching",
+    fallback_shading_style: "crosshatching",
+    lighting_mood: "Clear studio drawing-board illumination showing natural graphite tooth, directional pencil hatching for form volume, and unfinished draft immediacy",
+    negative_prompt: "finished black ink, solid spot blacks, color fills, painted, watercolor, digital cel shading, screentones, photorealistic, 3d render, outer page border frame, crop marks, margin notes, handwritten annotations, arrows, speech bubbles, text labels, watermark"
   }
 };
 
@@ -2535,7 +2544,8 @@ function ensureSaveAsModalMounted() {
     `<option value="cyberpunk_noir" style="background-color:#18181b;color:#f4f4f5;">Cyberpunk Noir</option>`,
     `<option value="indie_watercolor" style="background-color:#18181b;color:#f4f4f5;">Indie Watercolor &amp; Ink</option>`,
     `<option value="non_photo_blue" style="background-color:#18181b;color:#f4f4f5;">Non-Photo Blue Pencils (Print &amp; Hand-Ink)</option>`,
-    `<option value="clean_graphite" style="background-color:#18181b;color:#f4f4f5;">Clean Graphite Lineart (Print &amp; Color)</option>`
+    `<option value="clean_graphite" style="background-color:#18181b;color:#f4f4f5;">Clean Graphite Lineart (Print &amp; Color)</option>`,
+    `<option value="pencil_draft" style="background-color:#18181b;color:#f4f4f5;">Comic Pencil Draft (Graphite + Blue Underdrawing)</option>`
   ].join("");
 
   modal = document.createElement("div");
@@ -2911,7 +2921,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   // Dynamically mount "Non-Photo Blue Pencils" & "Clean Graphite Lineart" buttons and modal options if not already in index.html
   const NEW_SKETCH_PRESETS = [
     { key: "non_photo_blue", label: "Non-Photo Blue Pencils", modalLabel: "Non-Photo Blue Pencils (Print & Hand-Ink)" },
-    { key: "clean_graphite", label: "Clean Graphite Lineart", modalLabel: "Clean Graphite Lineart (Print & Color)" }
+    { key: "clean_graphite", label: "Clean Graphite Lineart", modalLabel: "Clean Graphite Lineart (Print & Color)" },
+    { key: "pencil_draft", label: "Comic Pencil Draft", modalLabel: "Comic Pencil Draft (Graphite + Blue Underdrawing)" }
   ];
 
   const existingPresetBtns = document.querySelectorAll(".style-preset-btn");
