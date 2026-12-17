@@ -78,12 +78,26 @@ const state = {
   offlineReason: "",
   imageModel: "gemini-3.1-flash-image",
   textModel: "gemini-4-carbon",
-  offlineBannerDismissed: false
+  offlineBannerDismissed: false,
+  styleSync: null,
+  rateLimit: {
+    configured_rpm: 6,
+    effective_rpm: 6,
+    min_interval_sec: 10.0,
+    next_slot_in_sec: 0.0,
+    can_generate_now: true,
+    waiting_reason: "",
+    rate_limit_hits_429: 0
+  },
+  batchRestyling: false,
+  cancelBatchRestyle: false,
+  batchRestyleProgress: null
 };
 
 const projectRenderListeners = [];
 const tabChangeListeners = [];
 const connectivityListeners = [];
+const styleSyncListeners = [];
 
 // ---------------------------------------------------------------------------
 // Utilities & API Client
@@ -235,8 +249,450 @@ window.ComicForge = {
   toggleOfflineMode: (enableOffline) => toggleOfflineMode(enableOffline),
   onConnectivityChange: (fn) => {
     if (typeof fn === "function") connectivityListeners.push(fn);
+  },
+  getStyleSync: () => state.styleSync,
+  getRateLimit: () => state.rateLimit,
+  fetchRateLimitStatus: () => fetchRateLimitStatus(),
+  setRateLimitRpm: (rpm) => setRateLimitRpm(rpm),
+  waitForNextQuotaSlot: (onTick, shouldCancel) => waitForNextQuotaSlot(onTick, shouldCancel),
+  refreshStyleSync: () => fetchStyleSyncStatus(),
+  restylePanel: (panelId, candidatePath = null, extra = "") =>
+    restyleSinglePanel(panelId, candidatePath, extra),
+  runBatchRestyle: (forceAll = false) => runBatchRestyleCascade(forceAll),
+  onStyleSyncChange: (fn) => {
+    if (typeof fn === "function") styleSyncListeners.push(fn);
   }
 };
+
+
+function notifyStyleSyncListeners() {
+  styleSyncListeners.forEach((fn) => {
+    try {
+      fn(state.styleSync);
+    } catch (err) {
+      console.error("StyleSync listener error:", err);
+    }
+  });
+}
+
+async function fetchRateLimitStatus() {
+  if (!state.backendOnline) return state.rateLimit;
+  try {
+    const rl = await apiFetch("/api/system/rate-limit");
+    if (rl && typeof rl === "object") {
+      state.rateLimit = rl;
+    }
+  } catch (_) {}
+  return state.rateLimit;
+}
+
+async function setRateLimitRpm(rpm) {
+  const numRpm = Math.max(1, Math.min(60, parseInt(String(rpm || "6"), 10) || 6));
+  try {
+    const rl = await apiFetch("/api/system/rate-limit", {
+      method: "POST",
+      body: { rpm: numRpm, adaptive: true }
+    });
+    if (rl && typeof rl === "object") {
+      state.rateLimit = rl;
+    }
+    if (state.project) renderStyleAnchorSection();
+    showToast(
+      `Image quota pacer set to ${state.rateLimit.effective_rpm} RPM (~${state.rateLimit.min_interval_sec}s cycle).`,
+      "info"
+    );
+  } catch (err) {
+    showToast(`Failed to update pacing: ${err.message}`, "error");
+  }
+}
+window.setRateLimitRpm = setRateLimitRpm;
+
+/**
+ * Queries the backend's sliding-window quota pacer and counts down smoothly until
+ * `next_slot_in_sec <= 0.1` (or `shouldCancel()` returns true).
+ */
+async function waitForNextQuotaSlot(onTick = null, shouldCancel = null) {
+  const rl = await fetchRateLimitStatus();
+  let remaining = Number(rl?.next_slot_in_sec || 0);
+  if (remaining <= 0.25) return false;
+
+  const endAt = Date.now() + remaining * 1000;
+  while (true) {
+    if (typeof shouldCancel === "function" && shouldCancel()) {
+      return true;
+    }
+    const msLeft = endAt - Date.now();
+    if (msLeft <= 120) break;
+    const secLeft = Math.max(1, Math.ceil(msLeft / 1000));
+    if (typeof onTick === "function") {
+      onTick(secLeft, state.rateLimit);
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.min(250, msLeft)));
+  }
+  return Boolean(typeof shouldCancel === "function" && shouldCancel());
+}
+
+function applyStyleSyncReport(report) {
+  if (report && report.rate_limit) {
+    state.rateLimit = report.rate_limit;
+  }
+  state.styleSync = report || null;
+  if (state.project) {
+    renderProjectBanner();
+    renderStyleAnchorSection();
+    renderCharacterGrid();
+    renderLocationGrid();
+  }
+  notifyStyleSyncListeners();
+}
+
+async function fetchStyleSyncStatus() {
+  if (!state.project || !state.project.id) {
+    state.styleSync = null;
+    return null;
+  }
+  try {
+    const report = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/style-sync`
+    );
+    applyStyleSyncReport(report);
+    return report;
+  } catch (err) {
+    console.warn("Could not fetch style-sync status:", err);
+    return null;
+  }
+}
+
+async function acknowledgeCurrentStyleSync() {
+  if (!state.project) return;
+  try {
+    const report = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/style-sync/acknowledge`,
+      { method: "POST" }
+    );
+    applyStyleSyncReport(report);
+    showToast("Marked all current artwork as matching the active Style Bible.", "info");
+  } catch (err) {
+    showToast(`Failed to update style flag: ${err.message}`, "error");
+  }
+}
+window.acknowledgeCurrentStyleSync = acknowledgeCurrentStyleSync;
+
+function jumpToStyleRestyleBar() {
+  switchStudioTab("cast-world");
+  setTimeout(() => {
+    document.getElementById("style-sync-restyle-bar")?.scrollIntoView({
+      behavior: "smooth",
+      block: "center"
+    });
+  }, 60);
+}
+window.jumpToStyleRestyleBar = jumpToStyleRestyleBar;
+
+async function restyleCharacter(characterId, target = "both", silentToast = false) {
+  if (!state.project) return;
+  if (!state.aiReady) {
+    showToast("Restyling requires Google Cloud connection.", "info");
+    return;
+  }
+  const busyKey = `char:${characterId}`;
+  state.busyKeys.add(busyKey);
+  renderCharacterGrid();
+
+  try {
+    const res = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/characters/${encodeURIComponent(characterId)}/restyle`,
+      { method: "POST", body: { target } }
+    );
+    replaceCharacterInState(res.character);
+    if (res.rate_limit) state.rateLimit = res.rate_limit;
+    if (res.style_sync) state.styleSync = res.style_sync;
+    renderProjectBanner();
+    renderStyleAnchorSection();
+    renderCharacterGrid();
+    notifyListeners();
+    notifyStyleSyncListeners();
+    if (!silentToast) {
+      showToast(`Restyled ${res.character.name} (poses preserved)!`, "success");
+    }
+  } catch (err) {
+    if (!silentToast) showToast(`Character restyle failed: ${err.message}`, "error");
+    throw err;
+  } finally {
+    state.busyKeys.delete(busyKey);
+    renderCharacterGrid();
+  }
+}
+window.restyleCharacter = restyleCharacter;
+
+async function restyleLocation(locationId, silentToast = false) {
+  if (!state.project) return;
+  if (!state.aiReady) {
+    showToast("Restyling requires Google Cloud connection.", "info");
+    return;
+  }
+  const busyKey = `loc:${locationId}`;
+  state.busyKeys.add(busyKey);
+  renderLocationGrid();
+
+  try {
+    const res = await apiFetch(
+      `/api/projects/${encodeURIComponent(state.project.id)}/locations/${encodeURIComponent(locationId)}/restyle`,
+      { method: "POST", body: {} }
+    );
+    replaceLocationInState(res.location);
+    if (res.rate_limit) state.rateLimit = res.rate_limit;
+    if (res.style_sync) state.styleSync = res.style_sync;
+    renderProjectBanner();
+    renderStyleAnchorSection();
+    renderLocationGrid();
+    notifyListeners();
+    notifyStyleSyncListeners();
+    if (!silentToast) {
+      showToast(`Restyled location "${res.location.name}" (layout preserved)!`, "success");
+    }
+  } catch (err) {
+    if (!silentToast) showToast(`Location restyle failed: ${err.message}`, "error");
+    throw err;
+  } finally {
+    state.busyKeys.delete(busyKey);
+    renderLocationGrid();
+  }
+}
+window.restyleLocation = restyleLocation;
+
+async function restyleSinglePanel(panelId, candidatePath = null, extraInstructions = "", silentToast = false) {
+  if (!state.project) return null;
+  if (!state.aiReady) {
+    showToast("Restyling requires Google Cloud connection.", "info");
+    return null;
+  }
+  const res = await apiFetch(
+    `/api/projects/${encodeURIComponent(state.project.id)}/panels/${encodeURIComponent(panelId)}/restyle`,
+    {
+      method: "POST",
+      body: {
+        candidate_path: candidatePath || null,
+        auto_approve: true,
+        extra_instructions: extraInstructions
+      }
+    }
+  );
+  updatePanelInProject(res.panel);
+  (state.project.pages || []).forEach((pg) => {
+    (pg.slots || []).forEach((slot) => {
+      if (slot.panel_id === panelId && slot.image_path) {
+        slot.image_path = null;
+      }
+    });
+  });
+  if (res.rate_limit) state.rateLimit = res.rate_limit;
+  if (res.style_sync) state.styleSync = res.style_sync;
+  renderProjectBanner();
+  renderStyleAnchorSection();
+  notifyListeners();
+  notifyStyleSyncListeners();
+  if (!silentToast) {
+    showToast(
+      `Restyled Panel ${res.panel.page_number}.${res.panel.panel_order} into new style (pose & framing locked)!`,
+      "success"
+    );
+  }
+  return res;
+}
+
+function stopBatchRestyleCascade() {
+  if (state.batchRestyling) {
+    state.cancelBatchRestyle = true;
+    renderStyleAnchorSection();
+    showToast("Stopping after current step...", "info");
+  }
+}
+window.stopBatchRestyleCascade = stopBatchRestyleCascade;
+
+async function runBatchRestyleCascade(forceAll = false) {
+  if (!state.project || state.batchRestyling) return;
+  if (!state.aiReady) {
+    showToast("Connect to Google Cloud AI before running 1-Click Restyle.", "info");
+    return;
+  }
+
+  if (!state.project.style_anchor?.is_locked) {
+    try {
+      const savedStyle = await apiFetch(
+        `/api/projects/${encodeURIComponent(state.project.id)}/style`,
+        { method: "PUT", body: collectStyleFormPayload(false) }
+      );
+      state.project.style_anchor = savedStyle;
+      const hint = document.getElementById("style-save-hint");
+      if (hint) hint.textContent = "";
+    } catch (err) {
+      showToast(`Could not save style settings: ${err.message}`, "error");
+      return;
+    }
+  }
+
+  const report = (await fetchStyleSyncStatus()) || state.styleSync;
+  if (!report) return;
+
+  const tasks = [];
+  const staleStyleRefs = report.style_refs?.out_of_sync_paths?.length || 0;
+  const totalStyleRefs = report.style_refs?.paths?.length || 0;
+  if (forceAll ? totalStyleRefs > 0 : staleStyleRefs > 0) {
+    tasks.push({
+      kind: "style_refs",
+      label: "Style Anchor Reference Frame(s)"
+    });
+  }
+
+  for (const ch of report.characters || []) {
+    const hasAny = ch.has_turnaround || ch.has_expressions;
+    if (!hasAny) continue;
+    if (forceAll || ch.any_out_of_sync) {
+      let target = "both";
+      if (!forceAll) {
+        if (ch.turnaround_out_of_sync && !ch.expressions_out_of_sync) target = "turnaround";
+        else if (!ch.turnaround_out_of_sync && ch.expressions_out_of_sync) target = "expressions";
+      }
+      tasks.push({
+        kind: "character",
+        id: ch.id,
+        target,
+        label: `Character Sheet: ${ch.name}`
+      });
+    }
+  }
+
+  for (const loc of report.locations || []) {
+    if (!loc.has_reference) continue;
+    if (forceAll || loc.reference_out_of_sync) {
+      tasks.push({
+        kind: "location",
+        id: loc.id,
+        label: `Location Sheet: ${loc.name}`
+      });
+    }
+  }
+
+  for (const pn of report.panels || []) {
+    if (!pn.source_image_path) continue;
+    if (forceAll || pn.out_of_sync) {
+      tasks.push({
+        kind: "panel",
+        id: pn.id,
+        sourcePath: pn.source_image_path,
+        label: `Panel ${pn.page_number}.${pn.panel_order}`
+      });
+    }
+  }
+
+  if (!tasks.length) {
+    showToast("All existing visual assets are already synced with the current Style Bible!", "info");
+    return;
+  }
+
+  state.batchRestyling = true;
+  state.cancelBatchRestyle = false;
+  let completed = 0;
+  let errors = 0;
+
+  // Poll backend rate-limit telemetry every 1.5s while in-flight so any 429 retry wait is visible live!
+  const pollTimer = setInterval(async () => {
+    if (!state.batchRestyling) return;
+    const rl = await fetchRateLimitStatus();
+    if (state.batchRestyleProgress && rl) {
+      if (rl.waiting_reason === "429_backoff" && rl.next_slot_in_sec > 0) {
+        state.batchRestyleProgress.subStatus = `Vertex AI 429 limit hit — cooling down ${Math.ceil(rl.next_slot_in_sec)}s before automatic retry (adapted to ${rl.effective_rpm} RPM)...`;
+        renderStyleAnchorSection();
+      } else if (rl.waiting_reason === "pacing" && rl.next_slot_in_sec > 0) {
+        state.batchRestyleProgress.subStatus = `Quota pacer waiting ${Math.ceil(rl.next_slot_in_sec)}s for safe image slot (${rl.effective_rpm} RPM)...`;
+        renderStyleAnchorSection();
+      } else if (state.batchRestyleProgress.phase === "rendering" && state.batchRestyleProgress.subStatus) {
+        state.batchRestyleProgress.subStatus = "";
+        renderStyleAnchorSection();
+      }
+    }
+  }, 1500);
+
+  try {
+    for (let i = 0; i < tasks.length; i++) {
+      if (state.cancelBatchRestyle) break;
+      const t = tasks[i];
+
+      // Pre-flight check & visual countdown until exact next safe quota slot opens
+      const cancelledDuringWait = await waitForNextQuotaSlot(
+        (secLeft, rlInfo) => {
+          state.batchRestyleProgress = {
+            current: i + 1,
+            total: tasks.length,
+            label: t.label,
+            phase: "cooldown",
+            subStatus: `Quota pacer cooldown: next slot opens in ${secLeft}s (${rlInfo?.effective_rpm || 6} RPM)...`
+          };
+          renderStyleAnchorSection();
+        },
+        () => state.cancelBatchRestyle
+      );
+      if (cancelledDuringWait || state.cancelBatchRestyle) break;
+
+      state.batchRestyleProgress = {
+        current: i + 1,
+        total: tasks.length,
+        label: t.label,
+        phase: "rendering",
+        subStatus: ""
+      };
+      renderStyleAnchorSection();
+      notifyStyleSyncListeners();
+
+      try {
+        if (t.kind === "style_refs") {
+          const res = await apiFetch(
+            `/api/projects/${encodeURIComponent(state.project.id)}/style/restyle-references`,
+            { method: "POST", body: { force: forceAll } }
+          );
+          state.project.style_anchor = res.style_anchor;
+          if (res.rate_limit) state.rateLimit = res.rate_limit;
+          if (res.style_sync) state.styleSync = res.style_sync;
+        } else if (t.kind === "character") {
+          await restyleCharacter(t.id, t.target, true);
+        } else if (t.kind === "location") {
+          await restyleLocation(t.id, true);
+        } else if (t.kind === "panel") {
+          await restyleSinglePanel(t.id, t.sourcePath, "", true);
+        }
+        completed++;
+      } catch (stepErr) {
+        errors++;
+        console.error(`Restyle failed on ${t.label}:`, stepErr);
+        showToast(`Failed on ${t.label}: ${stepErr.message}`, "error");
+      }
+    }
+  } finally {
+    clearInterval(pollTimer);
+    const wasCancelled = state.cancelBatchRestyle;
+    state.batchRestyling = false;
+    state.cancelBatchRestyle = false;
+    state.batchRestyleProgress = null;
+    await fetchStyleSyncStatus();
+    notifyListeners();
+
+    if (wasCancelled) {
+      showToast(
+        `Paused restyle (${completed}/${tasks.length} saved). Click 1-Click Restyle anytime to resume remaining assets!`,
+        "info"
+      );
+    } else if (errors === 0) {
+      showToast(
+        `Restyled all ${completed} asset(s) to the new style while preserving poses & layouts!`,
+        "success"
+      );
+    } else {
+      showToast(`Restyle finished: ${completed} saved, ${errors} failed (click again to retry remaining).`, "info");
+    }
+  }
+}
+window.runBatchRestyleCascade = runBatchRestyleCascade;
 
 // ---------------------------------------------------------------------------
 // Health & Project Lifecycle
@@ -396,6 +852,7 @@ async function toggleOfflineMode(enableOffline) {
     state.offlineReason = data.offline_reason || "";
     state.imageModel = data.image_model || state.imageModel;
     state.textModel = data.text_model || state.textModel;
+    if (data.rate_limit) state.rateLimit = data.rate_limit;
     if (!state.aiReady) state.offlineBannerDismissed = false;
     renderConnectivityUI();
 
@@ -471,9 +928,11 @@ async function selectProject(projectId) {
     state.project = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}`);
     window.currentProject = state.project;
     localStorage.setItem("comicforge_active_project_id", state.project.id);
+    state.styleSync = null;
     renderProjectSelector();
     renderWorkspaceVisibility();
     renderActiveProject();
+    await fetchStyleSyncStatus();
   } catch (err) {
     showToast(`Failed to load project: ${err.message}`, "error");
   }
@@ -493,6 +952,7 @@ async function reloadSavedProject(askConfirmation = true) {
     window.currentProject = fresh;
     renderProjectSelector();
     renderActiveProject();
+    await fetchStyleSyncStatus();
     showToast(`Restored "${fresh.title}" from saved project.`, "info");
     return fresh;
   } catch (err) {
@@ -733,6 +1193,14 @@ function renderProjectBanner() {
     }">
       Panels Approved: ${approvedPanels}/${panels.length}
     </span>
+    ${
+      state.styleSync && state.styleSync.out_of_sync_count > 0
+        ? `<button type="button" onclick="window.jumpToStyleRestyleBar()"
+             class="px-2.5 py-1 rounded-full border text-[11px] font-bold bg-amber-500/20 hover:bg-amber-500/30 border-amber-500/70 text-amber-300 transition">
+             &#x1F3A8; Style Changed: ${state.styleSync.out_of_sync_count} to restyle
+           </button>`
+        : ""
+    }
   `;
 }
 
@@ -740,7 +1208,164 @@ function renderProjectBanner() {
 // 1A. Global Style Anchor Section
 // ---------------------------------------------------------------------------
 
+function buildPacerSelectHtml() {
+  const curRpm = Number(state.rateLimit?.effective_rpm || 6);
+  const adapted =
+    state.rateLimit &&
+    state.rateLimit.configured_rpm &&
+    state.rateLimit.effective_rpm < state.rateLimit.configured_rpm;
+  const presets = [
+    { rpm: 10, label: "10 RPM (~6s • Fast)" },
+    { rpm: 6, label: "6 RPM (~10s • Balanced)" },
+    { rpm: 4, label: "4 RPM (~15s • Safe)" },
+    { rpm: 3, label: "3 RPM (~20s • Auto-Safe)" },
+    { rpm: 2, label: "2 RPM (~30s • Strict Quota)" }
+  ];
+  const hasMatch = presets.some((p) => p.rpm === curRpm);
+  const list = hasMatch
+    ? presets
+    : [{ rpm: curRpm, label: `${curRpm} RPM (~${Math.round(60 / Math.max(1, curRpm))}s)` }, ...presets];
+
+  return `
+    <label class="inline-flex items-center gap-1.5 text-[11px] text-zinc-300 bg-zinc-950/90 border border-zinc-800 rounded-xl px-2.5 py-1.5">
+      <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-400">${adapted ? "429 Adapted:" : "Quota Pacer:"}</span>
+      <select onchange="window.setRateLimitRpm(this.value)"
+        title="Automatic spacing between image generations to prevent Vertex AI 429 RESOURCE_EXHAUSTED errors"
+        class="bg-transparent text-amber-300 font-semibold text-[11px] focus:outline-none cursor-pointer">
+        ${list
+          .map(
+            (p) =>
+              `<option value="${p.rpm}" style="background-color:#18181b;color:#f4f4f5;" ${
+                p.rpm === curRpm ? "selected" : ""
+              }>${escapeHtml(p.label)}</option>`
+          )
+          .join("")}
+      </select>
+    </label>
+  `;
+}
+
+function renderStyleSyncActionBar() {
+  const formEl = document.getElementById("style-form");
+  if (!formEl || !formEl.parentNode) return;
+
+  let bar = document.getElementById("style-sync-restyle-bar");
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "style-sync-restyle-bar";
+    bar.className = "col-span-full w-full mb-4";
+    bar.style.gridColumn = "1 / -1";
+    bar.style.width = "100%";
+    formEl.parentNode.insertBefore(bar, formEl);
+  }
+
+  const sync = state.styleSync;
+  if (!sync || sync.total_existing_assets === 0) {
+    bar.innerHTML = `
+      <div class="rounded-xl bg-zinc-950/70 border border-zinc-800/80 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span class="text-zinc-400 text-[11px]">Automatic 429 Quota Pacer active for all image generations.</span>
+        ${buildPacerSelectHtml()}
+      </div>
+    `;
+    bar.classList.remove("hidden");
+    return;
+  }
+
+  bar.classList.remove("hidden");
+  const aiOffline = !state.aiReady;
+
+  if (state.batchRestyling && state.batchRestyleProgress) {
+    const { current, total, label, phase, subStatus } = state.batchRestyleProgress;
+    const pct = Math.round((current / Math.max(1, total)) * 100);
+    const isCooldown = phase === "cooldown";
+    bar.innerHTML = `
+      <div class="rounded-2xl bg-amber-950/75 border border-amber-500/70 p-4 space-y-2.5 shadow-lg">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="space-y-0.5">
+            <div class="flex items-center gap-2.5 text-xs font-bold text-amber-200">
+              <span class="w-4 h-4 border-2 border-amber-400 border-t-transparent rounded-full animate-spin shrink-0"></span>
+              <span>${isCooldown ? "Preparing Next Slot" : "Restyling"} (${current}/${total}): ${escapeHtml(label)}</span>
+            </div>
+            ${
+              subStatus
+                ? `<div class="text-[11px] font-mono text-amber-300/95 pl-6">${escapeHtml(subStatus)}</div>`
+                : `<div class="text-[11px] text-zinc-300/85 pl-6">Each completed image is saved immediately — safe to pause &amp; resume anytime.</div>`
+            }
+          </div>
+          <div class="flex items-center gap-2">
+            ${buildPacerSelectHtml()}
+            <button type="button" onclick="window.stopBatchRestyleCascade()"
+              ${state.cancelBatchRestyle ? "disabled" : ""}
+              class="rounded-lg bg-zinc-900 hover:bg-rose-950 text-zinc-200 hover:text-rose-200 border border-zinc-700 px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50">
+              ${state.cancelBatchRestyle ? "Stopping..." : "Stop After Current"}
+            </button>
+          </div>
+        </div>
+        <div class="w-full h-2 rounded-full bg-zinc-950 overflow-hidden border border-zinc-800">
+          <div class="h-full bg-gradient-to-r from-amber-500 to-emerald-400 transition-all duration-300" style="width:${pct}%"></div>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (sync.out_of_sync_count > 0) {
+    const c = sync.counts || {};
+    const parts = [];
+    if (c.style_refs?.out_of_sync) parts.push(`${c.style_refs.out_of_sync} Style Ref`);
+    if (c.characters?.out_of_sync) parts.push(`${c.characters.out_of_sync} Character Sheet${c.characters.out_of_sync === 1 ? "" : "s"}`);
+    if (c.locations?.out_of_sync) parts.push(`${c.locations.out_of_sync} Location${c.locations.out_of_sync === 1 ? "" : "s"}`);
+    if (c.panels?.out_of_sync) parts.push(`${c.panels.out_of_sync} Panel${c.panels.out_of_sync === 1 ? "" : "s"}`);
+
+    bar.innerHTML = `
+      <div class="rounded-2xl bg-amber-950/65 border border-amber-500/70 p-4 flex flex-wrap items-center justify-between gap-3 shadow-lg">
+        <div class="space-y-1 max-w-2xl text-xs">
+          <div class="font-bold text-amber-300 flex items-center gap-2">
+            <span>&#x1F3A8; Style Change Detected — ${sync.out_of_sync_count} Existing Asset${sync.out_of_sync_count === 1 ? "" : "s"} Rendered in Previous Style</span>
+          </div>
+          <p class="text-amber-100/90 leading-relaxed">
+            Out of sync: <strong>${escapeHtml(parts.join(" • "))}</strong>.
+            Converts in dependency order (Style &rarr; Cast &rarr; Locations &rarr; Panels) while preserving poses &amp; bubble alignment, auto-paced to avoid Vertex AI <code>429</code> errors.
+          </p>
+        </div>
+        <div class="flex items-center gap-2 flex-wrap shrink-0">
+          ${buildPacerSelectHtml()}
+          <button type="button" onclick="window.runBatchRestyleCascade(false)"
+            ${aiOffline ? "disabled" : ""}
+            title="${aiOffline ? "Requires Google Cloud connection" : ""}"
+            class="rounded-xl bg-gradient-to-r from-amber-500 to-amber-400 hover:from-amber-400 hover:to-amber-300 disabled:opacity-40 disabled:pointer-events-none text-zinc-950 font-bold px-4 py-2 text-xs shadow-md shadow-amber-500/15 transition">
+            ${aiOffline ? "&#x1F4BB; Restyle Offline" : `&#x2728; 1-Click Restyle (${sync.out_of_sync_count})`}
+          </button>
+          <button type="button" onclick="window.acknowledgeCurrentStyleSync()"
+            title="Clear the out-of-sync flag without re-rendering images"
+            class="rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-700 px-3 py-2 text-xs font-semibold transition">
+            Mark as Synced
+          </button>
+        </div>
+      </div>
+    `;
+  } else {
+    bar.innerHTML = `
+      <div class="rounded-xl bg-zinc-950/80 border border-zinc-800/90 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span class="text-emerald-300/90 font-medium">
+          &#x2713; All ${sync.total_existing_assets} existing visual asset${sync.total_existing_assets === 1 ? "" : "s"} match the current Style Bible.
+        </span>
+        <div class="flex items-center gap-2 flex-wrap">
+          ${buildPacerSelectHtml()}
+          <button type="button" onclick="window.runBatchRestyleCascade(true)"
+            ${aiOffline ? "disabled" : ""}
+            title="Re-render all existing sheets & panels through the pose-preserving restyle pipeline"
+            class="rounded-lg bg-zinc-900 hover:bg-zinc-800 disabled:opacity-40 text-amber-300 border border-zinc-700 px-3 py-1.5 text-[11px] font-semibold transition">
+            &#x1F3A8; Re-Apply Style to All (${sync.total_existing_assets})
+          </button>
+        </div>
+      </div>
+    `;
+  }
+}
+
 function renderStyleAnchorSection() {
+  renderStyleSyncActionBar();
   const sa = state.project.style_anchor;
   const isLocked = Boolean(sa.is_locked);
   const isGenerating = state.busyKeys.has("style-gen");
@@ -901,7 +1526,15 @@ function renderCharacterGrid() {
               <h4 class="text-base font-bold text-white truncate">${escapeHtml(char.name)}</h4>
               <span class="text-[11px] font-mono text-zinc-500">${escapeHtml(char.id)}</span>
             </div>
-            <div class="flex items-center gap-2 shrink-0">
+            <div class="flex items-center gap-1.5 flex-wrap shrink-0">
+              ${
+                (state.styleSync?.characters || []).some((sc) => sc.id === char.id && sc.any_out_of_sync)
+                  ? `<span title="Rendered under previous Style Bible — click Restyle Pose to convert medium while keeping poses"
+                       class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-950 text-amber-300 border border-amber-600/80">
+                       &#x1F3A8; OLD STYLE
+                     </span>`
+                  : ""
+              }
               ${lockBadge}
             </div>
           </div>
@@ -996,6 +1629,18 @@ function renderCharacterGrid() {
                      class="rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:pointer-events-none text-zinc-950 font-semibold px-3.5 py-1.5 text-xs transition">
                      ${!state.aiReady ? "&#x1F4BB; AI Offline" : char.expression_sheet_path ? "&#x21BB; Regenerate Expressions" : "&#x2728; Generate Expressions"}
                    </button>`
+            }
+
+            ${
+              activeImage
+                ? `<button type="button"
+                     onclick="window.restyleCharacter('${escapeHtml(char.id)}', '${viewMode === "expressions" ? "expressions" : "turnaround"}')"
+                     ${isBusy || !state.aiReady || state.batchRestyling ? "disabled" : ""}
+                     title="Convert existing sheet into current Style Bible while preserving poses (works even when Soul ID is locked)"
+                     class="rounded-lg bg-amber-950/90 hover:bg-amber-500 text-amber-300 hover:text-zinc-950 border border-amber-500/50 disabled:opacity-40 disabled:pointer-events-none px-3 py-1.5 text-xs font-bold transition">
+                     &#x1F3A8; Restyle Pose
+                   </button>`
+                : ""
             }
 
             <button type="button"
@@ -1222,6 +1867,13 @@ function renderLocationGrid() {
                      </label>`
                   : ""
               }
+              ${
+                (state.styleSync?.locations || []).some((sl) => sl.id === loc.id && sl.reference_out_of_sync)
+                  ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-950 text-amber-300 border border-amber-600/80">
+                       &#x1F3A8; OLD STYLE
+                     </span>`
+                  : ""
+              }
               <span class="text-[10px] font-bold px-2 py-0.5 rounded-full border ${
                 loc.is_locked
                   ? "bg-emerald-950 text-emerald-300 border-emerald-700/80"
@@ -1268,6 +1920,17 @@ function renderLocationGrid() {
               class="rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:pointer-events-none text-zinc-950 font-semibold px-3 py-1.5 text-xs transition">
               ${!state.aiReady ? "&#x1F4BB; Offline" : loc.reference_image_path ? "&#x21BB; Regenerate" : "&#x2728; Generate"}
             </button>
+            ${
+              loc.reference_image_path
+                ? `<button type="button"
+                     onclick="window.restyleLocation('${escapeHtml(loc.id)}')"
+                     ${isBusy || !state.aiReady || state.batchRestyling ? "disabled" : ""}
+                     title="Convert existing location sheet to current Style Bible while preserving architectural geometry"
+                     class="rounded-lg bg-amber-950/90 hover:bg-amber-500 text-amber-300 hover:text-zinc-950 border border-amber-500/50 disabled:opacity-40 disabled:pointer-events-none px-2.5 py-1.5 text-xs font-bold transition">
+                     &#x1F3A8; Restyle
+                   </button>`
+                : ""
+            }
             <button type="button"
               onclick="window.openEditModal('location', '${escapeHtml(loc.id)}')"
               ${loc.is_locked || isBusy ? "disabled" : ""}
@@ -1500,6 +2163,7 @@ function ensureSaveAsModalMounted() {
           <select id="save-as-clone-mode"
             class="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3 py-2.5 text-xs text-zinc-100 font-medium focus:outline-none focus:border-amber-500">
             <option value="full" style="background-color:#18181b;color:#f4f4f5;">Full Duplicate — Everything (Cast, World, Script, Panels, Images &amp; Page Layouts)</option>
+            <option value="restyle_poses" style="background-color:#18181b;color:#f4f4f5;">Convert Existing Art to New Style — Clone &amp; Auto-Restyle All Poses/Panels</option>
             <option value="restyle" style="background-color:#18181b;color:#f4f4f5;">Restyle Branch — Keep Cast, World, Script &amp; Storyboard (Clear Generated Images)</option>
             <option value="new_issue" style="background-color:#18181b;color:#f4f4f5;">Next Issue / Episode — Keep Locked Style, Cast &amp; Location Sheets (Blank Script &amp; Page 1)</option>
           </select>
@@ -1553,7 +2217,9 @@ function ensureSaveAsModalMounted() {
     const sourceTitle = state.project.title;
     const newTitle = document.getElementById("save-as-title-input").value.trim();
     const newSynopsis = document.getElementById("save-as-synopsis-input").value.trim();
-    const cloneMode = document.getElementById("save-as-clone-mode").value || "full";
+    const rawCloneChoice = document.getElementById("save-as-clone-mode").value || "full";
+    const autoRunPoseRestyle = rawCloneChoice === "restyle_poses";
+    const cloneMode = autoRunPoseRestyle ? "full" : rawCloneChoice;
     const presetChoice = document.getElementById("save-as-style-preset").value || "__keep__";
     const includeUnsaved = Boolean(document.getElementById("save-as-include-unsaved")?.checked);
     const submitBtn = document.getElementById("confirm-save-as-btn");
@@ -1588,8 +2254,11 @@ function ensureSaveAsModalMounted() {
         "success"
       );
       await refreshProjectList(created.id);
-      if (cloneMode === "restyle") {
+      if (cloneMode === "restyle" || autoRunPoseRestyle) {
         switchStudioTab("cast-world");
+      }
+      if (autoRunPoseRestyle) {
+        setTimeout(() => runBatchRestyleCascade(true), 200);
       }
     } catch (err) {
       showToast(`Save As failed: ${err.message}`, "error");
@@ -1890,8 +2559,16 @@ document.addEventListener("DOMContentLoaded", async () => {
       );
       state.project.style_anchor = updated;
       document.getElementById("style-save-hint").textContent = "";
+      await fetchStyleSyncStatus();
       renderStyleAnchorSection();
-      showToast("Saved Global Style Anchor.", "success");
+      if (state.styleSync && state.styleSync.out_of_sync_count > 0) {
+        showToast(
+          `Saved new Style Bible — ${state.styleSync.out_of_sync_count} existing asset(s) ready for 1-Click Restyle!`,
+          "info"
+        );
+      } else {
+        showToast("Saved Global Style Anchor.", "success");
+      }
     } catch (err) {
       showToast(err.message, "error");
     }

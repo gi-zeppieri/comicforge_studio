@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import hashlib
 import io
+import json
 import logging
 import os
 from pathlib import Path
@@ -138,6 +140,36 @@ class ProjectSaveAsRequest(BaseModel):
 class GenerateSheetRequest(BaseModel):
     """Optional extra art-direction notes when generating or regenerating a sheet."""
 
+    extra_instructions: str = Field(default="", max_length=1500)
+
+
+class RateLimitConfigRequest(BaseModel):
+    """Payload for configuring the image generation quota pacer."""
+
+    rpm: int = Field(..., ge=1, le=60)
+    min_post_gap_sec: float | None = Field(default=None, ge=0.5, le=30.0)
+    adaptive: bool = Field(default=True)
+
+
+class StyleRefsRestyleRequest(BaseModel):
+    """Payload for restyling attached StyleAnchor reference images to match updated StyleAnchor."""
+
+    force: bool = Field(default=False)
+    extra_instructions: str = Field(default="", max_length=1500)
+
+
+class CharacterRestyleRequest(BaseModel):
+    """Payload for pose-preserving restyle of a character's turnaround and/or expression sheet."""
+
+    target: str = Field(default="both", pattern="^(both|turnaround|expressions)$")
+    extra_instructions: str = Field(default="", max_length=1500)
+
+
+class PanelRestyleRequest(BaseModel):
+    """Payload for pose- & framing-preserving restyle of an existing panel take."""
+
+    candidate_path: str | None = Field(default=None)
+    auto_approve: bool = Field(default=True)
     extra_instructions: str = Field(default="", max_length=1500)
 
 
@@ -270,6 +302,288 @@ def _valid_style_refs(storage: StorageManager, style_anchor: StyleAnchor) -> lis
         except (FileNotFoundError, InvalidPathError):
             logger.warning("Skipping missing style reference image: %s", path)
     return valid
+
+
+def _normalize_style_token(val: str | None) -> str:
+    return " ".join(str(val or "").strip().lower().split())
+
+
+def _compute_style_fingerprint(style_anchor: StyleAnchor) -> str:
+    """Compute a deterministic 12-char hash of the visual medium & palette rules."""
+    payload = "|".join(
+        [
+            _normalize_style_token(style_anchor.art_style),
+            _normalize_style_token(style_anchor.color_palette),
+            _normalize_style_token(style_anchor.lighting_mood),
+            _normalize_style_token(style_anchor.line_weight),
+            _normalize_style_token(style_anchor.shading_style),
+            _normalize_style_token(style_anchor.negative_prompt),
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def _style_sync_file(project_id: str) -> Path:
+    return (WORKSPACE_DIR / project_id / "style_sync.json").resolve()
+
+
+def _collect_all_project_images(project: Project) -> list[str]:
+    paths: list[str] = []
+    for p in project.style_anchor.reference_image_paths or []:
+        if p and p.strip():
+            paths.append(p.strip())
+    for ch in project.characters or []:
+        if ch.turnaround_image_path:
+            paths.append(ch.turnaround_image_path.strip())
+        if getattr(ch, "expression_sheet_path", None):
+            paths.append(ch.expression_sheet_path.strip())
+    for loc in project.locations or []:
+        if loc.reference_image_path:
+            paths.append(loc.reference_image_path.strip())
+    for pn in project.panels or []:
+        if pn.approved_image_path:
+            paths.append(pn.approved_image_path.strip())
+        for cand in pn.candidates or []:
+            if cand and cand.strip():
+                paths.append(cand.strip())
+    return list(dict.fromkeys(paths))
+
+
+def _write_style_ledger(project_id: str, ledger: dict[str, Any]) -> None:
+    fpath = _style_sync_file(project_id)
+    if not fpath.parent.is_dir():
+        return
+    tmp_path = fpath.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(ledger, indent=2), encoding="utf-8")
+    tmp_path.replace(fpath)
+
+
+def _load_or_init_style_ledger(project: Project) -> dict[str, Any]:
+    """Load or initialize workspace/{project_id}/style_sync.json and stamp newly created images."""
+    current_fp = _compute_style_fingerprint(project.style_anchor)
+    fpath = _style_sync_file(project.id)
+    all_imgs = _collect_all_project_images(project)
+
+    if not fpath.is_file():
+        ledger: dict[str, Any] = {
+            "current_fingerprint": current_fp,
+            "previous_fingerprint": None,
+            "style_change_count": 0,
+            "image_fingerprints": {img: current_fp for img in all_imgs},
+        }
+        _write_style_ledger(project.id, ledger)
+        return ledger
+
+    try:
+        ledger = json.loads(fpath.read_text(encoding="utf-8"))
+        if not isinstance(ledger, dict):
+            raise ValueError("Invalid ledger root")
+    except Exception:
+        ledger = {
+            "current_fingerprint": current_fp,
+            "previous_fingerprint": None,
+            "style_change_count": 0,
+            "image_fingerprints": {img: current_fp for img in all_imgs},
+        }
+        _write_style_ledger(project.id, ledger)
+        return ledger
+
+    fp_map = ledger.get("image_fingerprints")
+    if not isinstance(fp_map, dict):
+        fp_map = {}
+        ledger["image_fingerprints"] = fp_map
+
+    recorded_current = str(ledger.get("current_fingerprint") or current_fp)
+    dirty = False
+
+    for img in all_imgs:
+        if img not in fp_map:
+            fp_map[img] = recorded_current
+            dirty = True
+
+    if recorded_current != current_fp:
+        ledger["previous_fingerprint"] = recorded_current
+        ledger["current_fingerprint"] = current_fp
+        ledger["style_change_count"] = int(ledger.get("style_change_count") or 0) + 1
+        dirty = True
+
+    if dirty:
+        _write_style_ledger(project.id, ledger)
+    return ledger
+
+
+def _stamp_project_images(project: Project, paths: list[str], fingerprint: str | None = None) -> dict[str, Any]:
+    ledger = _load_or_init_style_ledger(project)
+    fp = fingerprint or _compute_style_fingerprint(project.style_anchor)
+    fp_map = ledger.setdefault("image_fingerprints", {})
+    for p in paths:
+        if p and p.strip():
+            fp_map[p.strip()] = fp
+    _write_style_ledger(project.id, ledger)
+    return ledger
+
+
+def _synced_style_refs(
+    storage: StorageManager,
+    project: Project,
+    ledger: dict[str, Any] | None = None,
+) -> list[str]:
+    """Return existing StyleAnchor reference images that match the CURRENT StyleAnchor fingerprint."""
+    active_ledger = ledger or _load_or_init_style_ledger(project)
+    current_fp = _compute_style_fingerprint(project.style_anchor)
+    fp_map: dict[str, str] = active_ledger.get("image_fingerprints") or {}
+    valid = _valid_style_refs(storage, project.style_anchor)
+    return [p for p in valid if fp_map.get(p, current_fp) == current_fp]
+
+
+def _save_panel_image_safe(
+    storage: StorageManager,
+    project_id: str,
+    image_bytes: bytes,
+    filename: str,
+) -> str:
+    try:
+        return storage.save_image(
+            project_id=project_id,
+            category="panels",
+            image_bytes=image_bytes,
+            filename=filename,
+        )
+    except Exception:
+        panels_dir = (WORKSPACE_DIR / project_id / "panels").resolve()
+        panels_dir.mkdir(parents=True, exist_ok=True)
+        out_path = panels_dir / filename
+        out_path.write_bytes(image_bytes)
+        return f"/workspace/{project_id}/panels/{filename}"
+
+
+def _build_style_sync_report(
+    project: Project,
+    ledger: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    active_ledger = ledger or _load_or_init_style_ledger(project)
+    current_fp = _compute_style_fingerprint(project.style_anchor)
+    fp_map: dict[str, str] = active_ledger.get("image_fingerprints") or {}
+
+    def is_stale(path: str | None) -> bool:
+        if not path or not path.strip():
+            return False
+        return fp_map.get(path.strip(), current_fp) != current_fp
+
+    style_paths = [p for p in (project.style_anchor.reference_image_paths or []) if p]
+    stale_style_paths = [p for p in style_paths if is_stale(p)]
+
+    char_items: list[dict[str, Any]] = []
+    char_total_assets = 0
+    char_stale_assets = 0
+    for ch in project.characters or []:
+        has_turn = bool(ch.turnaround_image_path)
+        turn_stale = is_stale(ch.turnaround_image_path) if has_turn else False
+        expr_path = getattr(ch, "expression_sheet_path", None)
+        has_expr = bool(expr_path)
+        expr_stale = is_stale(expr_path) if has_expr else False
+
+        if has_turn:
+            char_total_assets += 1
+            if turn_stale:
+                char_stale_assets += 1
+        if has_expr:
+            char_total_assets += 1
+            if expr_stale:
+                char_stale_assets += 1
+
+        char_items.append(
+            {
+                "id": ch.id,
+                "name": ch.name,
+                "is_locked": bool(ch.is_locked),
+                "has_turnaround": has_turn,
+                "turnaround_path": ch.turnaround_image_path,
+                "turnaround_out_of_sync": turn_stale,
+                "has_expressions": has_expr,
+                "expression_path": expr_path,
+                "expressions_out_of_sync": expr_stale,
+                "any_out_of_sync": bool(turn_stale or expr_stale),
+            }
+        )
+
+    loc_items: list[dict[str, Any]] = []
+    loc_total_assets = 0
+    loc_stale_assets = 0
+    for loc in project.locations or []:
+        has_ref = bool(loc.reference_image_path)
+        ref_stale = is_stale(loc.reference_image_path) if has_ref else False
+        if has_ref:
+            loc_total_assets += 1
+            if ref_stale:
+                loc_stale_assets += 1
+        loc_items.append(
+            {
+                "id": loc.id,
+                "name": loc.name,
+                "is_locked": bool(loc.is_locked),
+                "has_reference": has_ref,
+                "reference_path": loc.reference_image_path,
+                "reference_out_of_sync": ref_stale,
+            }
+        )
+
+    ordered_panels = sorted(
+        list(project.panels or []),
+        key=lambda p: (int(p.page_number), int(p.panel_order)),
+    )
+    panel_items: list[dict[str, Any]] = []
+    panel_total_assets = 0
+    panel_stale_assets = 0
+    for pn in ordered_panels:
+        cands = list(pn.candidates or [])
+        active_img = pn.approved_image_path or (cands[-1] if cands else None)
+        has_img = bool(active_img)
+        active_stale = is_stale(active_img) if has_img else False
+        if has_img:
+            panel_total_assets += 1
+            if active_stale:
+                panel_stale_assets += 1
+        cand_sync = {c: (not is_stale(c)) for c in cands if c}
+        panel_items.append(
+            {
+                "id": pn.id,
+                "page_number": pn.page_number,
+                "panel_order": pn.panel_order,
+                "source_image_path": active_img,
+                "is_approved": bool(pn.approved_image_path),
+                "out_of_sync": active_stale,
+                "candidate_in_sync": cand_sync,
+            }
+        )
+
+    total_assets = len(style_paths) + char_total_assets + loc_total_assets + panel_total_assets
+    out_of_sync_count = (
+        len(stale_style_paths) + char_stale_assets + loc_stale_assets + panel_stale_assets
+    )
+
+    return {
+        "project_id": project.id,
+        "current_fingerprint": current_fp,
+        "previous_fingerprint": active_ledger.get("previous_fingerprint"),
+        "style_change_count": int(active_ledger.get("style_change_count") or 0),
+        "total_existing_assets": total_assets,
+        "out_of_sync_count": out_of_sync_count,
+        "has_out_of_sync_art": out_of_sync_count > 0,
+        "counts": {
+            "style_refs": {"total": len(style_paths), "out_of_sync": len(stale_style_paths)},
+            "characters": {"total": char_total_assets, "out_of_sync": char_stale_assets},
+            "locations": {"total": loc_total_assets, "out_of_sync": loc_stale_assets},
+            "panels": {"total": panel_total_assets, "out_of_sync": panel_stale_assets},
+        },
+        "style_refs": {
+            "paths": style_paths,
+            "out_of_sync_paths": stale_style_paths,
+        },
+        "characters": char_items,
+        "locations": loc_items,
+        "panels": panel_items,
+    }
 
 
 def _build_turnaround_prompt(
@@ -415,6 +729,7 @@ async def health_check(
         "image_model": ai_engine.image_model,
         "text_model": ai_engine.text_model,
         "workspace_dir": str(WORKSPACE_DIR),
+        "rate_limit": ai_engine.get_rate_limit_status(),
     }
 
 
@@ -426,6 +741,25 @@ async def set_offline_mode(
     """Manually toggle Local-Only (Offline) Mode on or off."""
     ai_engine.set_force_offline(payload.offline)
     return await health_check(ai_engine=ai_engine, refresh=True)
+
+
+@app.get("/api/system/rate-limit", tags=["system"])
+async def get_rate_limit_info(ai_engine: AIEngineDep) -> dict[str, Any]:
+    """Return live image generation quota pacer status and exact seconds until next safe image slot."""
+    return ai_engine.get_rate_limit_status()
+
+
+@app.post("/api/system/rate-limit", tags=["system"])
+async def update_rate_limit_info(
+    payload: RateLimitConfigRequest,
+    ai_engine: AIEngineDep,
+) -> dict[str, Any]:
+    """Configure image generation RPM target and post-completion safety gap."""
+    return ai_engine.configure_rate_limit(
+        rpm=payload.rpm,
+        min_post_gap_sec=payload.min_post_gap_sec,
+        adaptive=payload.adaptive,
+    )
 
 
 @app.post(
@@ -456,7 +790,9 @@ async def list_projects(storage: StorageDep) -> list[ProjectSummary]:
 @app.get("/api/projects/{project_id}", response_model=Project, tags=["projects"])
 async def load_project(project_id: str, storage: StorageDep) -> Project:
     """Load full project state from workspace/{project_id}/project.json."""
-    return storage.load_project(project_id)
+    proj = storage.load_project(project_id)
+    _load_or_init_style_ledger(proj)
+    return proj
 
 
 @app.put("/api/projects/{project_id}", response_model=Project, tags=["projects"])
@@ -470,7 +806,11 @@ async def save_project(project_id: str, project: Project, storage: StorageDep) -
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Payload project.id '{project.id}' does not match URL project_id '{validated_id}'.",
         )
-    return storage.save_project(project)
+    existing_proj = storage.load_project(validated_id)
+    _load_or_init_style_ledger(existing_proj)
+    saved_proj = storage.save_project(project)
+    _load_or_init_style_ledger(saved_proj)
+    return saved_proj
 
 
 def _rewrite_workspace_paths(obj: Any, src_id: str, new_id: str) -> Any:
@@ -552,6 +892,8 @@ async def save_project_as(
     """
     src_id = storage.validate_project_id(project_id)
     disk_source = storage.load_project(src_id)
+    src_ledger = _load_or_init_style_ledger(disk_source)
+    src_fp = _compute_style_fingerprint(disk_source.style_anchor)
 
     source_dict = (
         payload.project_snapshot.model_dump(mode="json")
@@ -608,8 +950,9 @@ async def save_project_as(
                 cloned_dict[ts_field] = shell_dict[ts_field]
 
         if payload.style_anchor_override is not None:
+            kept_refs = list((cloned_dict.get("style_anchor") or {}).get("reference_image_paths") or [])
             override_dict = payload.style_anchor_override.model_dump(mode="json")
-            override_dict["reference_image_paths"] = []
+            override_dict["reference_image_paths"] = [] if payload.clone_mode == "restyle" else kept_refs
             override_dict["is_locked"] = False
             cloned_dict["style_anchor"] = override_dict
 
@@ -655,7 +998,25 @@ async def save_project_as(
             cloned_dict["pages"] = shell_dict.get("pages") or []
 
         cloned_project = Project.model_validate(cloned_dict)
-        return storage.save_project(cloned_project)
+        saved_clone = storage.save_project(cloned_project)
+        clone_fp = _compute_style_fingerprint(saved_clone.style_anchor)
+        if payload.clone_mode == "restyle":
+            clone_img_fps: dict[str, str] = {}
+        else:
+            raw_fp_map = dict(src_ledger.get("image_fingerprints") or {})
+            clone_img_fps = _rewrite_workspace_paths(raw_fp_map, src_id, new_id)
+            for img_p in _collect_all_project_images(saved_clone):
+                clone_img_fps.setdefault(img_p, src_fp)
+        _write_style_ledger(
+            new_id,
+            {
+                "current_fingerprint": clone_fp,
+                "previous_fingerprint": src_fp if clone_fp != src_fp else src_ledger.get("previous_fingerprint"),
+                "style_change_count": 1 if clone_fp != src_fp else int(src_ledger.get("style_change_count") or 0),
+                "image_fingerprints": clone_img_fps,
+            },
+        )
+        return saved_clone
     except Exception as exc:
         try:
             storage.delete_project(new_id)
@@ -686,10 +1047,20 @@ async def update_style_anchor(
     style_anchor: StyleAnchor,
     storage: StorageDep,
 ) -> StyleAnchor:
-    """Create, update, or lock/unlock a project's global StyleAnchor."""
+    """Create, update, or lock/unlock a project's global StyleAnchor and track style fingerprint changes."""
     project = storage.load_project(project_id)
+    ledger = _load_or_init_style_ledger(project)
+    old_fp = _compute_style_fingerprint(project.style_anchor)
+    new_fp = _compute_style_fingerprint(style_anchor)
+
     project.style_anchor = style_anchor
     storage.save_project(project)
+
+    if new_fp != old_fp:
+        ledger["previous_fingerprint"] = old_fp
+        ledger["current_fingerprint"] = new_fp
+        ledger["style_change_count"] = int(ledger.get("style_change_count") or 0) + 1
+        _write_style_ledger(project.id, ledger)
     return project.style_anchor
 
 
@@ -733,6 +1104,7 @@ async def upload_style_reference(
     )
     project.style_anchor.reference_image_paths.append(web_path)
     storage.save_project(project)
+    _stamp_project_images(project, [web_path])
     return project.style_anchor
 
 
@@ -755,7 +1127,7 @@ async def generate_style_reference(
             detail="Global Style Anchor is locked. Unlock it before generating new style references.",
         )
 
-    existing_refs = _valid_style_refs(storage, project.style_anchor)
+    existing_refs = _synced_style_refs(storage, project)
     prompt = (
         f"{project.style_anchor.to_prompt_block()}\n\n"
         "TASK: Create a master visual style anchor illustration that establishes the exact linework, "
@@ -777,6 +1149,7 @@ async def generate_style_reference(
     )
     project.style_anchor.reference_image_paths.append(web_path)
     storage.save_project(project)
+    _stamp_project_images(project, [web_path])
     return project.style_anchor
 
 
@@ -948,7 +1321,7 @@ async def generate_character_turnaround(
 
     extra = payload.extra_instructions if payload else ""
     prompt = _build_turnaround_prompt(project.style_anchor, character, extra_instructions=extra)
-    style_refs = _valid_style_refs(storage, project.style_anchor)
+    style_refs = _synced_style_refs(storage, project)
 
     image_bytes = await ai_engine.generate_image(
         prompt=prompt,
@@ -966,6 +1339,7 @@ async def generate_character_turnaround(
     )
     latest_char.turnaround_image_path = web_path
     storage.save_project(latest_project)
+    _stamp_project_images(latest_project, [web_path])
     return latest_char
 
 
@@ -997,7 +1371,7 @@ async def generate_character_expressions(
             refs.append(character.turnaround_image_path)
         except (FileNotFoundError, InvalidPathError):
             pass
-    refs.extend(_valid_style_refs(storage, project.style_anchor))
+    refs.extend(_synced_style_refs(storage, project))
 
     extra = payload.extra_instructions if payload else ""
     prompt = _build_expression_prompt(project.style_anchor, character, extra_instructions=extra)
@@ -1018,6 +1392,7 @@ async def generate_character_expressions(
     )
     latest_char.expression_sheet_path = web_path
     storage.save_project(latest_project)
+    _stamp_project_images(latest_project, [web_path])
     return latest_char
 
 
@@ -1050,6 +1425,7 @@ async def upload_character_turnaround(
     )
     character.turnaround_image_path = web_path
     storage.save_project(project)
+    _stamp_project_images(project, [web_path])
     return character
 
 
@@ -1184,7 +1560,7 @@ async def generate_location_reference(
 
     extra = payload.extra_instructions if payload else ""
     prompt = _build_location_prompt(project.style_anchor, location, extra_instructions=extra)
-    style_refs = _valid_style_refs(storage, project.style_anchor)
+    style_refs = _synced_style_refs(storage, project)
 
     image_bytes = await ai_engine.generate_image(
         prompt=prompt,
@@ -1202,6 +1578,7 @@ async def generate_location_reference(
     )
     latest_loc.reference_image_path = web_path
     storage.save_project(latest_project)
+    _stamp_project_images(latest_project, [web_path])
     return latest_loc
 
 
@@ -1234,6 +1611,7 @@ async def upload_location_reference(
     )
     location.reference_image_path = web_path
     storage.save_project(project)
+    _stamp_project_images(project, [web_path])
     return location
 
 
@@ -1320,6 +1698,369 @@ async def export_comic_issue(
 # ---------------------------------------------------------------------------
 # Mount Modular Workflow Routers (Steps 3-5)
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Style-Change Detection & Pose-Preserving Restyle Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/projects/{project_id}/style-sync", tags=["style-restyle"])
+async def get_project_style_sync(
+    project_id: str,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+) -> dict[str, Any]:
+    """Return per-asset style fingerprint sync status and live rate-limiter telemetry."""
+    project = storage.load_project(project_id)
+    ledger = _load_or_init_style_ledger(project)
+    report = _build_style_sync_report(project, ledger)
+    report["rate_limit"] = ai_engine.get_rate_limit_status()
+    return report
+
+
+@app.post("/api/projects/{project_id}/style-sync/acknowledge", tags=["style-restyle"])
+async def acknowledge_project_style_sync(
+    project_id: str,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+) -> dict[str, Any]:
+    """Mark all existing images in the project as matching the current StyleAnchor without re-rendering."""
+    project = storage.load_project(project_id)
+    current_fp = _compute_style_fingerprint(project.style_anchor)
+    all_imgs = _collect_all_project_images(project)
+    ledger = _load_or_init_style_ledger(project)
+    fp_map = ledger.setdefault("image_fingerprints", {})
+    for img in all_imgs:
+        fp_map[img] = current_fp
+    ledger["current_fingerprint"] = current_fp
+    _write_style_ledger(project.id, ledger)
+    report = _build_style_sync_report(project, ledger)
+    report["rate_limit"] = ai_engine.get_rate_limit_status()
+    return report
+
+
+@app.post("/api/projects/{project_id}/style/restyle-references", tags=["style-restyle"])
+async def restyle_style_reference_frames(
+    project_id: str,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+    payload: StyleRefsRestyleRequest | None = None,
+) -> dict[str, Any]:
+    """Convert existing StyleAnchor reference frames in-place to match the updated StyleAnchor."""
+    req = payload or StyleRefsRestyleRequest()
+    project = storage.load_project(project_id)
+    ledger = _load_or_init_style_ledger(project)
+    current_fp = _compute_style_fingerprint(project.style_anchor)
+    fp_map: dict[str, str] = ledger.get("image_fingerprints") or {}
+
+    valid_paths = _valid_style_refs(storage, project.style_anchor)
+    new_paths: list[str] = []
+    stamped: list[str] = []
+    restyled_count = 0
+
+    for old_path in project.style_anchor.reference_image_paths or []:
+        if old_path not in valid_paths:
+            continue
+        needs_restyle = req.force or (fp_map.get(old_path, current_fp) != current_fp)
+        if not needs_restyle:
+            new_paths.append(old_path)
+            continue
+
+        img_bytes = await ai_engine.restyle_image(
+            base_image=old_path,
+            style_prompt_block=project.style_anchor.to_prompt_block(),
+            asset_context=(
+                "Master comic book visual style anchor keyframe. Preserve the exact scene composition "
+                "and subject geometry from Image 1 while converting 100% of linework, shading, and palette "
+                "to the new target style."
+            ),
+            style_reference_images=stamped,
+            extra_instructions=req.extra_instructions,
+        )
+        new_web = storage.save_image(
+            project_id=project.id,
+            category="exports",
+            image_bytes=img_bytes,
+            filename=f"style_anchor_restyle_{uuid4().hex[:8]}.png",
+        )
+        new_paths.append(new_web)
+        stamped.append(new_web)
+        restyled_count += 1
+
+    latest_project = storage.load_project(project_id)
+    latest_project.style_anchor.reference_image_paths = new_paths
+    storage.save_project(latest_project)
+    updated_ledger = _stamp_project_images(latest_project, stamped, current_fp)
+    return {
+        "style_anchor": latest_project.style_anchor.model_dump(mode="json"),
+        "restyled_count": restyled_count,
+        "style_sync": _build_style_sync_report(latest_project, updated_ledger),
+        "rate_limit": ai_engine.get_rate_limit_status(),
+    }
+
+
+@app.post("/api/projects/{project_id}/characters/{character_id}/restyle", tags=["style-restyle"])
+async def restyle_character_sheets(
+    project_id: str,
+    character_id: str,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+    payload: CharacterRestyleRequest | None = None,
+) -> dict[str, Any]:
+    """
+    Pose-preserving style conversion of a character's existing 4-View Turnaround and/or
+    6-Expression Sheet into the current StyleAnchor (preserves character lock state).
+    """
+    req = payload or CharacterRestyleRequest()
+    project = storage.load_project(project_id)
+    character = _find_character(project, character_id)
+    ledger = _load_or_init_style_ledger(project)
+    current_fp = _compute_style_fingerprint(project.style_anchor)
+    style_refs = _synced_style_refs(storage, project, ledger)
+
+    has_turn = bool(character.turnaround_image_path)
+    expr_path = getattr(character, "expression_sheet_path", None)
+    has_expr = bool(expr_path)
+    if not has_turn and not has_expr:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Character '{character.name}' has no existing sheet to restyle. Generate one first.",
+        )
+
+    new_turn_path: str | None = None
+    new_expr_path: str | None = None
+    stamped: list[str] = []
+
+    if has_turn and req.target in {"both", "turnaround"}:
+        turn_context = (
+            f"4-view Character Turnaround Model Sheet for '{character.name}' "
+            "(front, 3/4, side profile, back aligned horizontally on a clean plain studio/paper background). "
+            f"Immutable traits: {character.immutable_traits or 'match Image 1'}. "
+            f"Outfit: {character.default_outfit or 'match Image 1'}. "
+            "Keep the exact 4 poses, proportions, facial structure, and costume geometry from Image 1."
+        )
+        turn_bytes = await ai_engine.restyle_image(
+            base_image=character.turnaround_image_path,
+            style_prompt_block=project.style_anchor.to_prompt_block(),
+            asset_context=turn_context,
+            style_reference_images=style_refs,
+            extra_instructions=req.extra_instructions,
+        )
+        new_turn_path = storage.save_image(
+            project_id=project.id,
+            category="cast",
+            image_bytes=turn_bytes,
+            filename=f"{character_id}_turnaround_restyle_{uuid4().hex[:8]}.png",
+        )
+        stamped.append(new_turn_path)
+
+    if has_expr and req.target in {"both", "expressions"}:
+        id_refs: list[str] = []
+        if new_turn_path:
+            id_refs.append(new_turn_path)
+        elif has_turn and (ledger.get("image_fingerprints") or {}).get(character.turnaround_image_path) == current_fp:
+            id_refs.append(character.turnaround_image_path)
+
+        expr_context = (
+            f"6-headshot Character Expression Reference Sheet (3x2 grid) for '{character.name}' on a clean plain background. "
+            "Keep the exact 6 facial expressions, head angles, and grid positions from Image 1."
+        )
+        expr_bytes = await ai_engine.restyle_image(
+            base_image=expr_path,
+            style_prompt_block=project.style_anchor.to_prompt_block(),
+            asset_context=expr_context,
+            style_reference_images=style_refs,
+            identity_reference_images=id_refs,
+            extra_instructions=req.extra_instructions,
+        )
+        new_expr_path = storage.save_image(
+            project_id=project.id,
+            category="cast",
+            image_bytes=expr_bytes,
+            filename=f"{character_id}_expressions_restyle_{uuid4().hex[:8]}.png",
+        )
+        stamped.append(new_expr_path)
+
+    latest_project = storage.load_project(project_id)
+    latest_char = _find_character(latest_project, character_id)
+    if new_turn_path:
+        latest_char.turnaround_image_path = new_turn_path
+    if new_expr_path:
+        latest_char.expression_sheet_path = new_expr_path
+    storage.save_project(latest_project)
+    updated_ledger = _stamp_project_images(latest_project, stamped, current_fp)
+    return {
+        "character": latest_char.model_dump(mode="json"),
+        "style_sync": _build_style_sync_report(latest_project, updated_ledger),
+        "rate_limit": ai_engine.get_rate_limit_status(),
+    }
+
+
+@app.post("/api/projects/{project_id}/locations/{location_id}/restyle", tags=["style-restyle"])
+async def restyle_location_sheet(
+    project_id: str,
+    location_id: str,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+    payload: GenerateSheetRequest | None = None,
+) -> dict[str, Any]:
+    """Architecture- & perspective-preserving style conversion of a Location Reference Sheet."""
+    project = storage.load_project(project_id)
+    location = _find_location(project, location_id)
+    if not location.reference_image_path:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Location '{location.name}' has no existing reference image to restyle.",
+        )
+
+    ledger = _load_or_init_style_ledger(project)
+    current_fp = _compute_style_fingerprint(project.style_anchor)
+    style_refs = _synced_style_refs(storage, project, ledger)
+    extra = payload.extra_instructions if payload else ""
+
+    loc_context = (
+        f"Unpopulated wide establishing Location Reference Sheet for '{location.name}'. "
+        f"Setting details: {location.description or 'match Image 1'}. "
+        "Preserve the exact architectural geometry, perspective lines, horizon, and prop layout from Image 1."
+    )
+    img_bytes = await ai_engine.restyle_image(
+        base_image=location.reference_image_path,
+        style_prompt_block=project.style_anchor.to_prompt_block(),
+        asset_context=loc_context,
+        style_reference_images=style_refs,
+        extra_instructions=extra,
+    )
+
+    latest_project = storage.load_project(project_id)
+    latest_loc = _find_location(latest_project, location_id)
+    new_web = storage.save_image(
+        project_id=latest_project.id,
+        category="locations",
+        image_bytes=img_bytes,
+        filename=f"{location_id}_ref_restyle_{uuid4().hex[:8]}.png",
+    )
+    latest_loc.reference_image_path = new_web
+    storage.save_project(latest_project)
+    updated_ledger = _stamp_project_images(latest_project, [new_web], current_fp)
+    return {
+        "location": latest_loc.model_dump(mode="json"),
+        "style_sync": _build_style_sync_report(latest_project, updated_ledger),
+        "rate_limit": ai_engine.get_rate_limit_status(),
+    }
+
+
+@app.post("/api/projects/{project_id}/panels/{panel_id}/restyle", tags=["style-restyle"])
+async def restyle_panel_take(
+    project_id: str,
+    panel_id: str,
+    storage: StorageDep,
+    ai_engine: AIEngineDep,
+    payload: PanelRestyleRequest | None = None,
+) -> dict[str, Any]:
+    """
+    Pose-, camera-, and layout-preserving style conversion of an existing panel take.
+    Appends the restyled image as a new candidate take (so the prior take is preserved)
+    and optionally auto-approves it.
+    """
+    req = payload or PanelRestyleRequest()
+    project = storage.load_project(project_id)
+    panel = next((p for p in (project.panels or []) if p.id == panel_id), None)
+    if panel is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Panel '{panel_id}' not found in project '{project.id}'.",
+        )
+
+    cands = list(panel.candidates or [])
+    source_path = (
+        (req.candidate_path or "").strip()
+        or panel.approved_image_path
+        or (cands[-1] if cands else None)
+    )
+    if not source_path:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Panel '{panel_id}' has no existing image to restyle.",
+        )
+
+    ledger = _load_or_init_style_ledger(project)
+    current_fp = _compute_style_fingerprint(project.style_anchor)
+    fp_map: dict[str, str] = ledger.get("image_fingerprints") or {}
+    style_refs = _synced_style_refs(storage, project, ledger)
+
+    synced_id_refs: list[str] = []
+    chars_by_id = {c.id: c for c in (project.characters or [])}
+    cast_names: list[str] = []
+    for cid in panel.character_ids or []:
+        ch = chars_by_id.get(cid)
+        if not ch:
+            continue
+        cast_names.append(ch.name)
+        if ch.turnaround_image_path and fp_map.get(ch.turnaround_image_path, current_fp) == current_fp:
+            try:
+                storage.resolve_asset_path(ch.turnaround_image_path)
+                synced_id_refs.append(ch.turnaround_image_path)
+            except (FileNotFoundError, InvalidPathError):
+                pass
+
+    if panel.location_id:
+        loc = next((l for l in (project.locations or []) if l.id == panel.location_id), None)
+        if loc and loc.reference_image_path and fp_map.get(loc.reference_image_path, current_fp) == current_fp:
+            try:
+                storage.resolve_asset_path(loc.reference_image_path)
+                synced_id_refs.append(loc.reference_image_path)
+            except (FileNotFoundError, InvalidPathError):
+                pass
+
+    cast_line = f" Characters in frame: {', '.join(cast_names)}." if cast_names else ""
+    panel_context = (
+        f"Sequential comic book story panel (Page {panel.page_number}, Panel {panel.panel_order}, "
+        f"camera angle: {panel.camera_angle}).{cast_line} "
+        f"Staging description: {(panel.visual_prompt or '').strip()[:500]} "
+        "CRITICAL: Lock exact character positions, poses, facial expressions, and camera framing to Image 1 "
+        "so existing page speech bubble placements and pointer tails remain aligned."
+    )
+
+    img_bytes = await ai_engine.restyle_image(
+        base_image=source_path,
+        style_prompt_block=project.style_anchor.to_prompt_block(),
+        asset_context=panel_context,
+        style_reference_images=style_refs,
+        identity_reference_images=synced_id_refs,
+        extra_instructions=req.extra_instructions,
+    )
+
+    latest_project = storage.load_project(project_id)
+    latest_panel = next((p for p in (latest_project.panels or []) if p.id == panel_id), None)
+    if latest_panel is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Panel no longer exists.")
+
+    new_web = _save_panel_image_safe(
+        storage=storage,
+        project_id=latest_project.id,
+        image_bytes=img_bytes,
+        filename=f"{panel_id}_restyle_{uuid4().hex[:8]}.png",
+    )
+    if latest_panel.candidates is None:
+        latest_panel.candidates = []
+    latest_panel.candidates.append(new_web)
+
+    if req.auto_approve:
+        latest_panel.approved_image_path = new_web
+        for pg in latest_project.pages or []:
+            for slot in getattr(pg, "slots", None) or []:
+                if getattr(slot, "panel_id", None) == panel_id and getattr(slot, "image_path", None):
+                    slot.image_path = None
+
+    storage.save_project(latest_project)
+    updated_ledger = _stamp_project_images(latest_project, [new_web], current_fp)
+    return {
+        "panel": latest_panel.model_dump(mode="json"),
+        "new_candidate_path": new_web,
+        "style_sync": _build_style_sync_report(latest_project, updated_ledger),
+        "rate_limit": ai_engine.get_rate_limit_status(),
+    }
+
 
 app.include_router(storyboard_router)
 app.include_router(panel_studio_router)

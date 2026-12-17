@@ -5,6 +5,7 @@ ComicForge Studio - Async Google GenAI Wrapper (google-genai SDK).
 Provides async methods for:
   - generate_image(prompt, reference_images, aspect_ratio) -> bytes
   - edit_image(base_image, mask_image, edit_prompt, reference_images) -> bytes
+  - restyle_image(base_image, style_prompt_block, asset_context, style_reference_images, identity_reference_images) -> bytes
   - analyze_json(prompt, images, response_schema) -> dict
   - parse_script_to_storyboard(script_text, project_data, target_page_count) -> dict
 """
@@ -12,6 +13,7 @@ Provides async methods for:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import base64
 import io
 import json
@@ -291,6 +293,28 @@ class AIEngine:
             "yes",
             "on",
         }
+        # Sliding-window image quota pacer & adaptive 429 recovery
+        try:
+            env_rpm = int((os.getenv("GEMINI_IMAGE_RPM") or "6").strip())
+        except ValueError:
+            env_rpm = 6
+        try:
+            env_gap = float((os.getenv("GEMINI_IMAGE_MIN_GAP_SEC") or "3.0").strip())
+        except ValueError:
+            env_gap = 3.0
+        self._configured_image_rpm: int = max(1, min(60, env_rpm))
+        self._effective_image_rpm: int = self._configured_image_rpm
+        self._min_post_gap_sec: float = max(0.5, min(30.0, env_gap))
+        self._adaptive_pacing: bool = True
+        self._image_start_timestamps: deque[float] = deque()
+        self._last_image_start_ts: float = 0.0
+        self._last_image_end_ts: float = 0.0
+        self._last_image_duration_sec: float = 0.0
+        self._cooldown_until_ts: float = 0.0
+        self._waiting_reason: str = ""
+        self._rate_limit_hits_429: int = 0
+        self._active_image_calls: int = 0
+        self._image_pacer_lock: asyncio.Lock | None = None
 
     @property
     def use_vertexai(self) -> bool:
@@ -336,6 +360,114 @@ class AIEngine:
         """Toggle manual offline/local-only mode and invalidate cached probe state."""
         self._force_offline = bool(enabled)
         self._cloud_reachable_cache = None
+
+    def _get_image_pacer_lock(self) -> asyncio.Lock:
+        """Lazily instantiate asyncio.Lock on the active event loop."""
+        if self._image_pacer_lock is None:
+            self._image_pacer_lock = asyncio.Lock()
+        return self._image_pacer_lock
+
+    def _prune_image_window(self, now: float) -> None:
+        """Drop image request timestamps older than the 62s sliding quota window."""
+        cutoff = now - 62.0
+        while self._image_start_timestamps and self._image_start_timestamps[0] < cutoff:
+            self._image_start_timestamps.popleft()
+
+    def _compute_next_slot_wait_sec(self, now: float | None = None) -> float:
+        """Compute exact seconds remaining until the next image request can safely start."""
+        ts = time.monotonic() if now is None else now
+        self._prune_image_window(ts)
+
+        wait_explicit = max(0.0, self._cooldown_until_ts - ts)
+        interval = 60.0 / max(1, self._effective_image_rpm)
+        wait_interval = (
+            max(0.0, (self._last_image_start_ts + interval) - ts)
+            if self._last_image_start_ts > 0.0
+            else 0.0
+        )
+        wait_gap = (
+            max(0.0, (self._last_image_end_ts + self._min_post_gap_sec) - ts)
+            if self._last_image_end_ts > 0.0
+            else 0.0
+        )
+        wait_window = (
+            max(0.0, (self._image_start_timestamps[0] + 62.0) - ts)
+            if len(self._image_start_timestamps) >= self._effective_image_rpm
+            else 0.0
+        )
+        return max(wait_explicit, wait_interval, wait_gap, wait_window)
+
+    def configure_rate_limit(
+        self,
+        rpm: int,
+        min_post_gap_sec: float | None = None,
+        adaptive: bool = True,
+    ) -> dict[str, Any]:
+        """Update image generation RPM pacing & reset adaptive throttling to the new target."""
+        clamped_rpm = max(1, min(60, int(rpm)))
+        self._configured_image_rpm = clamped_rpm
+        self._effective_image_rpm = clamped_rpm
+        if min_post_gap_sec is not None:
+            self._min_post_gap_sec = max(0.5, min(30.0, float(min_post_gap_sec)))
+        else:
+            self._min_post_gap_sec = 2.0 if clamped_rpm >= 10 else (3.0 if clamped_rpm >= 6 else 4.5)
+        self._adaptive_pacing = bool(adaptive)
+        now = time.monotonic()
+        if self._waiting_reason != "429_backoff":
+            self._cooldown_until_ts = 0.0
+            self._cooldown_until_ts = now + self._compute_next_slot_wait_sec(now)
+        return self.get_rate_limit_status()
+
+    def get_rate_limit_status(self) -> dict[str, Any]:
+        """Return live quota pacer telemetry and exact seconds until the next safe image slot."""
+        now = time.monotonic()
+        next_wait = round(self._compute_next_slot_wait_sec(now), 1)
+        return {
+            "configured_rpm": self._configured_image_rpm,
+            "effective_rpm": self._effective_image_rpm,
+            "adaptive_pacing": self._adaptive_pacing,
+            "min_interval_sec": round(60.0 / max(1, self._effective_image_rpm), 1),
+            "min_post_gap_sec": round(self._min_post_gap_sec, 1),
+            "next_slot_in_sec": next_wait,
+            "can_generate_now": bool(next_wait <= 0.1 and self._active_image_calls == 0),
+            "active_image_calls": self._active_image_calls,
+            "waiting_reason": self._waiting_reason,
+            "rate_limit_hits_429": self._rate_limit_hits_429,
+            "last_image_duration_sec": self._last_image_duration_sec,
+            "recent_requests_in_window": len(self._image_start_timestamps),
+        }
+
+    @staticmethod
+    def _extract_retry_after_seconds(exc: Exception) -> float | None:
+        """Extract explicit Retry-After / retryDelay seconds from a Google API 429 error if present."""
+        resp = getattr(exc, "response", None)
+        headers = getattr(resp, "headers", None)
+        if headers and hasattr(headers, "get"):
+            raw_hdr = headers.get("retry-after") or headers.get("Retry-After")
+            if raw_hdr is not None:
+                try:
+                    val = float(str(raw_hdr).strip())
+                    if val > 0:
+                        return min(90.0, max(5.0, val))
+                except ValueError:
+                    pass
+
+        combined = f"{exc} {getattr(exc, 'details', '')}"
+        patterns = [
+            r"retryDelay[\s'\":]+(\d+(?:\.\d+)?)\s*s",
+            r"retry\s+in\s+(\d+(?:\.\d+)?)\s*s",
+            r"retry_delay\s*\{[^}]*seconds:\s*(\d+)",
+        ]
+        for pattern in patterns:
+            m = re.search(pattern, combined, flags=re.IGNORECASE)
+            if m:
+                try:
+                    val = float(m.group(1))
+                    if val > 0:
+                        return min(90.0, max(5.0, val))
+                except ValueError:
+                    pass
+        return None
 
     def _probe_cloud_sync(self, timeout_sec: float = 1.35) -> tuple[bool, str]:
         """Fast TCP probe to Google Cloud Vertex AI / Gemini endpoint + local ADC file check."""
@@ -616,6 +748,125 @@ class AIEngine:
             )
 
         return await asyncio.to_thread(self._normalize_to_png, edited_raw_bytes)
+
+    async def restyle_image(
+        self,
+        base_image: str,
+        style_prompt_block: str,
+        asset_context: str = "",
+        style_reference_images: list[str] | None = None,
+        identity_reference_images: list[str] | None = None,
+        extra_instructions: str = "",
+    ) -> bytes:
+        """
+        Convert an existing comic asset (turnaround, expression sheet, location, or panel) into
+        a new StyleAnchor medium while locking Image 1's exact pose, camera framing, and layout.
+        """
+        if not style_prompt_block or not style_prompt_block.strip():
+            raise ValueError("style_prompt_block must be a non-empty string.")
+
+        base_bytes, base_mime = await asyncio.to_thread(self._read_image_source, base_image)
+        _base_size, matched_ratio = await asyncio.to_thread(
+            self._inspect_dimensions_and_ratio, base_bytes
+        )
+
+        contents: list[Any] = [types.Part.from_bytes(data=base_bytes, mime_type=base_mime)]
+
+        seen_refs: set[str] = {base_image.strip()}
+        clean_style_refs: list[str] = []
+        for ref in style_reference_images or []:
+            r = (ref or "").strip()
+            if r and r not in seen_refs:
+                seen_refs.add(r)
+                clean_style_refs.append(r)
+
+        clean_id_refs: list[str] = []
+        for ref in identity_reference_images or []:
+            r = (ref or "").strip()
+            if r and r not in seen_refs:
+                seen_refs.add(r)
+                clean_id_refs.append(r)
+
+        if clean_style_refs:
+            style_parts = await asyncio.gather(
+                *(self._load_image_part(r) for r in clean_style_refs)
+            )
+            contents.extend(style_parts)
+
+        if clean_id_refs:
+            id_parts = await asyncio.gather(
+                *(self._load_image_part(r) for r in clean_id_refs)
+            )
+            contents.extend(id_parts)
+
+        role_lines: list[str] = [
+            "- Image 1 is the STRUCTURE, POSE & COMPOSITION MASTER (use it ONLY for spatial geometry, camera framing, poses, expressions, and layout; DO NOT copy its old rendering medium or old color palette)."
+        ]
+        next_idx = 2
+        if clean_style_refs:
+            end_s = next_idx + len(clean_style_refs) - 1
+            s_label = (
+                f"Image {next_idx}"
+                if len(clean_style_refs) == 1
+                else f"Images {next_idx} through {end_s}"
+            )
+            role_lines.append(
+                f"- {s_label}: TARGET ARTISTIC STYLE & MEDIUM ANCHOR — adopt this exact linework medium, stroke texture, shading technique, and palette."
+            )
+            next_idx = end_s + 1
+
+        if clean_id_refs:
+            end_i = next_idx + len(clean_id_refs) - 1
+            i_label = (
+                f"Image {next_idx}"
+                if len(clean_id_refs) == 1
+                else f"Images {next_idx} through {end_i}"
+            )
+            role_lines.append(
+                f"- {i_label}: RESTYLED CHARACTER & LOCATION CONTINUITY REFERENCE(S) already rendered in the target style — match character likeness, outfit details, and environment motifs while keeping Image 1's exact pose and framing."
+            )
+
+        context_block = f"\nASSET TYPE & SCENE CONTEXT:\n{asset_context.strip()}\n" if asset_context.strip() else ""
+        extra_block = (
+            f"\nADDITIONAL RESTYLE NOTES:\n{extra_instructions.strip()}\n"
+            if extra_instructions.strip()
+            else ""
+        )
+
+        instruction = (
+            "TASK: Perform a 1:1 Pose-Locked & Composition-Locked Artistic Style Conversion of Image 1 "
+            "(as if masterfully re-drawing and re-rendering Image 1 over a lightbox in the new artistic medium).\n\n"
+            "ATTACHED IMAGE ROLES:\n"
+            + "\n".join(role_lines)
+            + "\n\n"
+            "=== TARGET STYLE SPECIFICATION (APPLY 100%) ===\n"
+            f"{style_prompt_block.strip()}\n"
+            f"{context_block}"
+            f"{extra_block}\n"
+            "=== STRICT CONVERSION RULES ===\n"
+            "1. LOCK GEOMETRY & POSES (1:1 REGISTRATION): Keep the exact camera angle, perspective lines, character placement, "
+            "body posture, hand/limb positions, head tilt, gaze direction, facial expression, clothing folds, and background architecture from Image 1.\n"
+            "2. REPLACE MEDIUM & PALETTE COMPLETELY: Completely discard Image 1's old rendering style, old color fills, old ink weight, "
+            "and old lighting tint. Re-render every line, surface, shadow, and background strictly in the TARGET STYLE SPECIFICATION above "
+            "(for example, if converting to monochrome pencil or graphite lineart on white paper, remove 100% of old color fills and heavy black ink shadows; "
+            "if converting from rough pencil sketch to full color ink, render complete crisp inking, shading, and colors).\n"
+            "3. CLEAN COMIC HYGIENE: Strictly NO text, NO speech bubbles, NO captions, NO view labels, NO watermarks, and NO added panel borders."
+        )
+
+        contents.append(types.Part.from_text(text=instruction))
+
+        config = types.GenerateContentConfig(
+            response_modalities=["IMAGE"],
+            image_config=types.ImageConfig(aspect_ratio=matched_ratio),
+        )
+
+        response = await self._generate_with_retry(
+            model=self.image_model,
+            contents=contents,
+            config=config,
+        )
+        restyled_raw_bytes = self._extract_image_bytes(response)
+        return await asyncio.to_thread(self._normalize_to_png, restyled_raw_bytes)
 
     async def analyze_json(
         self,
@@ -956,45 +1207,75 @@ class AIEngine:
     # Retry, Tier Fallback & Response Extraction Helpers
     # ------------------------------------------------------------------
 
-    async def _generate_with_retry(
+    async def _sleep_in_ticks(self, total_sec: float, reason: str) -> None:
+        """Sleep in <=1s increments while keeping _cooldown_until_ts and _waiting_reason live for UI polling."""
+        deadline = time.monotonic() + max(0.0, total_sec)
+        self._cooldown_until_ts = max(self._cooldown_until_ts, deadline)
+        self._waiting_reason = reason
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.05:
+                    break
+                await asyncio.sleep(min(remaining, 1.0))
+        finally:
+            if self._waiting_reason == reason:
+                self._waiting_reason = ""
+
+    async def _execute_model_loop(
         self,
+        client: genai.Client,
         model: str,
         contents: list[Any],
         config: types.GenerateContentConfig,
-        allow_tier_fallback: bool = False,
+        allow_tier_fallback: bool,
+        is_image_call: bool,
     ) -> types.GenerateContentResponse:
-        """Execute client.aio.models.generate_content with exponential backoff and tier fallback."""
-        if self._force_offline:
-            raise AIEngineOfflineError(
-                "Local-Only (Offline) Mode is active. Disable Offline Mode or reconnect to Google Cloud to run AI generation."
-            )
-        status_info = await self.check_cloud_connectivity(force_refresh=False, ttl_sec=5.0)
-        if not status_info["cloud_reachable"]:
-            raise AIEngineOfflineError(
-                f"Working locally (offline) — {status_info['reason']} Saved projects, layouts, bubbles, and PDF/CBZ exports remain available."
-            )
-        client = self._get_client()
         active_model = model
         last_exc: Exception | None = None
+        max_attempts = max(self.max_retries, 6) if is_image_call else self.max_retries
 
-        for attempt in range(1, self.max_retries + 1):
+        if is_image_call:
+            while True:
+                wait_sec = self._compute_next_slot_wait_sec(time.monotonic())
+                if wait_sec <= 0.05:
+                    break
+                logger.info(
+                    "Image quota pacer: waiting %.1fs for next safe slot (effective_rpm=%d)...",
+                    wait_sec,
+                    self._effective_image_rpm,
+                )
+                await self._sleep_in_ticks(wait_sec, "pacing")
+
+        for attempt in range(1, max_attempts + 1):
+            req_start = time.monotonic()
+            if is_image_call:
+                self._prune_image_window(req_start)
+                self._last_image_start_ts = req_start
+                self._image_start_timestamps.append(req_start)
+                self._active_image_calls += 1
             try:
-                return await client.aio.models.generate_content(
+                response = await client.aio.models.generate_content(
                     model=active_model,
                     contents=contents,
                     config=config,
                 )
+                if is_image_call:
+                    req_end = time.monotonic()
+                    self._last_image_end_ts = req_end
+                    self._last_image_duration_sec = round(req_end - req_start, 2)
+                    self._cooldown_until_ts = req_end + self._compute_next_slot_wait_sec(req_end)
+                return response
             except genai_errors.APIError as exc:
                 last_exc = exc
                 status_code = getattr(exc, "code", None)
+                is_429 = status_code == 429 or "resource_exhausted" in str(exc).lower()
 
-                # If Gemini 4 Carbon is called on a Free-Tier API key (403/404/429),
-                # automatically fall back to Gemini 4 Hydrogen so local dev never stalls.
                 can_fallback = (
                     allow_tier_fallback
                     and self.text_fallback_model
                     and active_model != self.text_fallback_model
-                    and status_code in {403, 404, 429}
+                    and (status_code in {403, 404, 429} or is_429)
                 )
                 if can_fallback:
                     logger.warning(
@@ -1007,15 +1288,55 @@ class AIEngine:
                     active_model = self.text_fallback_model
                     continue
 
-                is_retryable = status_code in {408, 429, 500, 502, 503, 504}
-                if not is_retryable or attempt == self.max_retries:
+                if is_429:
+                    self._rate_limit_hits_429 += 1
+                    if is_image_call:
+                        if self._image_start_timestamps:
+                            self._image_start_timestamps.pop()
+                        if self._adaptive_pacing and self._effective_image_rpm > 2:
+                            if self._effective_image_rpm > 6:
+                                self._effective_image_rpm = 6
+                            elif self._effective_image_rpm > 4:
+                                self._effective_image_rpm = 4
+                            elif self._effective_image_rpm > 3:
+                                self._effective_image_rpm = 3
+                            else:
+                                self._effective_image_rpm = 2
+                            self._min_post_gap_sec = min(10.0, max(self._min_post_gap_sec, 4.5))
+                            logger.warning(
+                                "429 RESOURCE_EXHAUSTED (#%d) — auto-adapted image pacing to %d RPM (%.1fs cycle).",
+                                self._rate_limit_hits_429,
+                                self._effective_image_rpm,
+                                60.0 / self._effective_image_rpm,
+                            )
+
+                    if attempt == max_attempts:
+                        raise AIEngineError(
+                            f"Gemini API quota exhausted (429) after {max_attempts} attempts: {exc}"
+                        ) from exc
+
+                    retry_after = self._extract_retry_after_seconds(exc)
+                    window_schedule = (15.0, 25.0, 38.0, 52.0, 65.0)
+                    fallback_wait = window_schedule[min(attempt - 1, len(window_schedule) - 1)]
+                    delay = (retry_after + 1.5) if retry_after is not None else fallback_wait
+                    logger.warning(
+                        "Gemini 429 RESOURCE_EXHAUSTED on attempt %d/%d; cooling down %.1fs before automatic retry...",
+                        attempt,
+                        max_attempts,
+                        delay,
+                    )
+                    await self._sleep_in_ticks(delay, "429_backoff")
+                    continue
+
+                is_retryable = status_code in {408, 500, 502, 503, 504}
+                if not is_retryable or attempt >= self.max_retries:
                     raise AIEngineError(f"Gemini API error ({status_code}): {exc}") from exc
-                delay = 1.5 * (2 ** (attempt - 1))
+                delay = 2.0 * (2 ** (attempt - 1))
                 logger.warning(
                     "Transient Gemini API error %s on attempt %d/%d; retrying in %.1fs...",
                     status_code,
                     attempt,
-                    self.max_retries,
+                    max_attempts,
                     delay,
                 )
                 await asyncio.sleep(delay)
@@ -1040,11 +1361,52 @@ class AIEngine:
                     raise AIEngineOfflineError(
                         "Google Cloud is unreachable (offline). You can continue editing and exporting your project locally."
                     ) from exc
-                if attempt == self.max_retries:
+                if attempt >= self.max_retries:
                     raise AIEngineError(f"Unexpected error calling Gemini model '{active_model}': {exc}") from exc
-                await asyncio.sleep(1.0 * attempt)
+                await asyncio.sleep(1.5 * attempt)
+            finally:
+                if is_image_call:
+                    self._active_image_calls = max(0, self._active_image_calls - 1)
 
         raise AIEngineError(f"Exhausted retries calling '{active_model}': {last_exc}")
+
+    async def _generate_with_retry(
+        self,
+        model: str,
+        contents: list[Any],
+        config: types.GenerateContentConfig,
+        allow_tier_fallback: bool = False,
+    ) -> types.GenerateContentResponse:
+        """Execute client.aio.models.generate_content with image quota pacing, 429 recovery, and tier fallback."""
+        if self._force_offline:
+            raise AIEngineOfflineError(
+                "Local-Only (Offline) Mode is active. Disable Offline Mode or reconnect to Google Cloud to run AI generation."
+            )
+        status_info = await self.check_cloud_connectivity(force_refresh=False, ttl_sec=5.0)
+        if not status_info["cloud_reachable"]:
+            raise AIEngineOfflineError(
+                f"Working locally (offline) — {status_info['reason']} Saved projects, layouts, bubbles, and PDF/CBZ exports remain available."
+            )
+        client = self._get_client()
+        is_image_call = model == self.image_model
+        if is_image_call:
+            async with self._get_image_pacer_lock():
+                return await self._execute_model_loop(
+                    client=client,
+                    model=model,
+                    contents=contents,
+                    config=config,
+                    allow_tier_fallback=allow_tier_fallback,
+                    is_image_call=True,
+                )
+        return await self._execute_model_loop(
+            client=client,
+            model=model,
+            contents=contents,
+            config=config,
+            allow_tier_fallback=allow_tier_fallback,
+            is_image_call=False,
+        )
 
     @staticmethod
     def _extract_image_bytes(response: types.GenerateContentResponse) -> bytes:

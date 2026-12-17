@@ -54,7 +54,9 @@
     busyGenPanels: new Set(),  // panel.id currently running /generate
     busyQaPanels: new Set(),   // panel.id currently running /qa-check
     busyFixPanels: new Set(),  // panel.id currently running /auto-fix
+    busyRestylePanels: new Set(), // panel.id currently running /restyle
     batchRunning: false,
+    batchStatusLabel: "",
     focusedCandidate: new Map(), // panel.id -> candidate_path selected for QA view
     promptTimers: new Map()      // panel.id -> debounce timer ID
   };
@@ -345,7 +347,7 @@
       batchRenderBtn.disabled = aiOffline || psState.batchRunning || unrenderedVisible.length === 0;
       batchRenderBtn.title = aiOffline ? "Requires Google Cloud connection" : "";
       batchRenderBtn.innerHTML = psState.batchRunning
-        ? `<span class="inline-block w-3.5 h-3.5 border-2 border-zinc-950 border-t-transparent rounded-full animate-spin mr-1.5 align-middle"></span>Batch Working...`
+        ? `<span class="inline-block w-3.5 h-3.5 border-2 border-zinc-950 border-t-transparent rounded-full animate-spin mr-1.5 align-middle"></span>${esc(psState.batchStatusLabel || "Batch Working...")}`
         : aiOffline
         ? `&#x1F4BB; Batch Render (Offline)`
         : `&#x2728; Render Unrendered (${unrenderedVisible.length})`;
@@ -499,7 +501,8 @@
     const isGenerating = psState.busyGenPanels.has(panel.id);
     const isCheckingQa = psState.busyQaPanels.has(panel.id);
     const isAutoFixing = psState.busyFixPanels.has(panel.id);
-    const isAnyBusy = isGenerating || isCheckingQa || isAutoFixing;
+    const isRestyling = psState.busyRestylePanels.has(panel.id);
+    const isAnyBusy = isGenerating || isCheckingQa || isAutoFixing || isRestyling;
     const aiOffline = Boolean(cf().isAiReady && !cf().isAiReady());
 
     const candidates = panel.candidates || [];
@@ -697,6 +700,14 @@
           </div>
 
           <div class="flex items-center gap-2 flex-wrap">
+            ${
+              (cf().getStyleSync?.()?.panels || []).some((sp) => sp.id === panel.id && sp.out_of_sync)
+                ? `<span title="Active take was rendered under a previous Style Bible — click Restyle on any take below to convert medium while keeping pose & framing"
+                     class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-950 text-amber-300 border border-amber-600/80">
+                     &#x1F3A8; OLD STYLE
+                   </span>`
+                : ""
+            }
             ${qaHeaderBadgeHtml}
             ${approvalBadgeHtml}
           </div>
@@ -946,6 +957,9 @@
         }
 
         const isAutoFixTake = candPath.includes("_autofix_");
+        const isRestyledTake = candPath.includes("_restyle_");
+        const isRestylingPanel = psState.busyRestylePanels.has(panel.id);
+        const aiOffline = Boolean(cf().isAiReady && !cf().isAiReady());
 
         return `
           <div class="rounded-xl bg-zinc-950 border ${borderCls} overflow-hidden flex flex-col justify-between shadow-lg transition">
@@ -961,7 +975,7 @@
               <!-- Top-Left Take & Approval Ribbons -->
               <div class="absolute top-2 left-2 flex items-center gap-1.5 pointer-events-none">
                 <span class="px-2 py-0.5 rounded-md bg-black/80 text-zinc-200 font-mono text-[10px] font-bold border border-zinc-700/80">
-                  #${idx + 1}${isAutoFixTake ? " • Fixed" : ""}
+                  #${idx + 1}${isRestyledTake ? " • Restyled" : isAutoFixTake ? " • Fixed" : ""}
                 </span>
                 ${
                   isApproved
@@ -997,6 +1011,16 @@
                     : "bg-zinc-800 hover:bg-emerald-600 hover:text-zinc-950 hover:border-emerald-500 text-zinc-100 border-zinc-700"
                 } disabled:opacity-40 disabled:pointer-events-none">
                 ${isApproved ? "&#x2713; Approved" : "Approve"}
+              </button>
+
+              <button type="button"
+                data-ps-action="restyle-candidate"
+                data-panel="${esc(panel.id)}"
+                data-cand-path="${esc(candPath)}"
+                ${isAnyBusy || aiOffline ? "disabled" : ""}
+                title="Convert Take #${idx + 1} into current Style Bible while locking exact pose, framing & bubble alignment"
+                class="rounded-lg bg-amber-950/90 hover:bg-amber-500 text-amber-300 hover:text-zinc-950 border border-amber-500/50 px-2.5 py-1.5 text-xs font-bold transition disabled:opacity-40 disabled:pointer-events-none">
+                ${isRestylingPanel ? "..." : "&#x1F3A8; Restyle"}
               </button>
 
               <button type="button"
@@ -1303,6 +1327,7 @@
       }
 
       cf().updatePanel(updatedPanel);
+      if (cf().refreshStyleSync) cf().refreshStyleSync();
       if (!silentToast) {
         cf().showToast(
           `Rendered ${num_variations} variation${num_variations === 1 ? "" : "s"} for Panel ${updatedPanel.page_number}.${updatedPanel.panel_order}!`,
@@ -1483,6 +1508,31 @@
     }
   }
 
+  async function handleRestyleCandidate(panelId, candidatePath) {
+    const project = cf().getProject();
+    if (!project || psState.busyRestylePanels.has(panelId)) return;
+    if (cf().isAiReady && !cf().isAiReady()) {
+      cf().showToast("Local-Only (Offline) Mode: Restyling requires Google Cloud connection.", "info");
+      return;
+    }
+    const card = document.querySelector(`[data-ps-card="${CSS.escape(panelId)}"]`);
+    const extraNotes = (card?.querySelector(`[data-ps-extra]`)?.value || "").trim();
+
+    psState.busyRestylePanels.add(panelId);
+    refreshSinglePanelCardInDom(panelId);
+    try {
+      const res = await cf().restylePanel(panelId, candidatePath, extraNotes);
+      if (res && res.new_candidate_path) {
+        psState.focusedCandidate.set(panelId, res.new_candidate_path);
+      }
+    } catch (err) {
+      cf().showToast(`Panel restyle failed: ${err.message}`, "error");
+    } finally {
+      psState.busyRestylePanels.delete(panelId);
+      refreshSinglePanelCardInDom(panelId);
+    }
+  }
+
   async function handleDeleteCandidate(panelId, candidatePath) {
     const project = cf().getProject();
     if (!project || !candidatePath) return;
@@ -1521,15 +1571,29 @@
     }
 
     psState.batchRunning = true;
+    psState.batchStatusLabel = `Starting (1/${queue.length})...`;
     renderPanelStudioTab(project);
 
     try {
-      for (const panel of queue) {
+      for (let i = 0; i < queue.length; i++) {
+        const panel = queue[i];
+        if (cf().waitForNextQuotaSlot) {
+          await cf().waitForNextQuotaSlot((secLeft) => {
+            psState.batchStatusLabel = `Quota Cooldown ${secLeft}s (${i + 1}/${queue.length})...`;
+            const btn = document.getElementById("ps-batch-render-btn");
+            if (btn) {
+              btn.innerHTML = `<span class="inline-block w-3.5 h-3.5 border-2 border-zinc-950 border-t-transparent rounded-full animate-spin mr-1.5 align-middle"></span>${cf().escapeHtml(psState.batchStatusLabel)}`;
+            }
+          });
+        }
+        psState.batchStatusLabel = `Rendering P${panel.page_number}.${panel.panel_order} (${i + 1}/${queue.length})...`;
+        renderPanelStudioTab(cf().getProject());
         await handleGeneratePanel(panel.id, true);
       }
       cf().showToast(`Batch render finished (${queue.length} panel${queue.length === 1 ? "" : "s"}).`, "success");
     } finally {
       psState.batchRunning = false;
+      psState.batchStatusLabel = "";
       renderPanelStudioTab(cf().getProject());
     }
   }
@@ -1571,6 +1635,12 @@
     cf().onProjectRender((project) => {
       renderPanelStudioTab(project);
     });
+    if (cf().onStyleSyncChange) {
+      cf().onStyleSyncChange(() => {
+        const project = cf().getProject();
+        if (project) renderPanelStudioTab(project);
+      });
+    }
     if (cf().onConnectivityChange) {
       cf().onConnectivityChange(() => {
         const project = cf().getProject();
@@ -1645,6 +1715,9 @@
             break;
           case "auto-fix":
             handleAutoFixCandidate(panelId, candPath);
+            break;
+          case "restyle-candidate":
+            handleRestyleCandidate(panelId, candPath);
             break;
           case "delete-candidate":
             handleDeleteCandidate(panelId, candPath);
